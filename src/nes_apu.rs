@@ -614,8 +614,8 @@ impl NesApu {
     }
 
     fn write_status(&mut self, data: u8) -> Value {
-        for channel in 0..5 {
-            self.enabled[channel] = data & (1 << channel) != 0;
+        for (channel, enabled) in self.enabled.iter_mut().enumerate() {
+            *enabled = data & (1 << channel) != 0;
         }
         if !self.enabled[0] {
             self.pulse[0].length = 0;
@@ -1857,9 +1857,9 @@ mod tests {
         assert!((tables.tnd[(15 * 16) * 128] - tnd_out(15.0, 0.0, 0.0)).abs() < 1e-15);
         // The documented lookup approximations agree with the formulas: the
         // TND table is within 4% except 26 DMC-only levels 1..26 (up to 4.7%).
-        for n in 1..31 {
+        for (n, exact) in tables.pulse.iter().enumerate().take(31).skip(1) {
             let approx = 95.52 / (8128.0 / n as f64 + 100.0);
-            assert!((approx / tables.pulse[n] - 1.0).abs() < 0.005);
+            assert!((approx / exact - 1.0).abs() < 0.005);
         }
         let mut above = 0;
         for t in 0..16 {

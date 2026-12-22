@@ -195,7 +195,7 @@ impl Service {
         );
         let owner = source_review::source_owner(source);
         commit(response, move |writer| {
-            writer.put_document(&owner, source_review::SOURCE_RENDERS, &record.id, &record)
+            writer.insert_document(&owner, source_review::SOURCE_RENDERS, &record.id, &record)
         })
     }
     /// Listener addresses belong to this process, not to the stored job result.
@@ -472,7 +472,7 @@ impl Service {
         });
         let project = input.project.expect("checked project");
         commit(response, move |writer| {
-            writer.put_document(&project, "render", &id, &record)
+            writer.insert_document(&project, "render", &id, &record)
         })
     }
     pub(super) fn present_review(&mut self, input: PresentReviewInput) -> Handled {
@@ -564,7 +564,7 @@ impl Service {
         }
         self.refresh_review_url(&mut response, &project);
         commit(response, move |writer| {
-            writer.put_document(&project, "presentation", &stored.id, &stored)
+            writer.insert_document(&project, "presentation", &stored.id, &stored)
         })
     }
     pub(super) fn read_feedback(
@@ -753,7 +753,7 @@ impl Service {
         );
         let project = project.to_owned();
         commit(response, move |writer| {
-            writer.put_document(&project, "feedback", &feedback.id, &feedback)
+            writer.insert_document(&project, "feedback", &feedback.id, &feedback)
         })
     }
     /// Saves the person's unfinished marks for a presentation.
@@ -810,6 +810,13 @@ impl Service {
         if let Some(replay) = self.replay("deliver_draft", &job_id, &[&request_hash]) {
             return replay;
         }
+        let _changes = match Store::lock_changes(&self.workspace, CHANGE_WAIT) {
+            Ok(lock) => lock,
+            Err(error) => return ToolResponse::error(error.0),
+        };
+        if let Some(replay) = self.replay("deliver_draft", &job_id, &[&request_hash]) {
+            return replay;
+        }
         let Some(draft) = self.draft(project, presentation) else {
             return ToolResponse::refused(
                 Code::EmptyDeliveredFeedback,
@@ -830,9 +837,7 @@ impl Service {
         let project = project.to_owned();
         let committed = self.store_mut(false).and_then(|store| {
             store.write(|writer| {
-                if writer.job(&job_id)?.is_some() {
-                    return Ok(());
-                }
+                refuse_recorded_job(writer, &job_id)?;
                 pending(writer)?;
                 writer.delete_document(&project, DRAFTS, &draft_id)?;
                 writer.record_job(&job_id, "deliver_draft", &request_hash, &record)

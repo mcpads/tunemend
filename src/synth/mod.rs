@@ -403,9 +403,7 @@ impl Synthesizer {
         let c = &mut self.channels[channel];
         c.controllers[1] = 0;
         c.controllers[11] = 127;
-        for pedal in 64..=69 {
-            c.controllers[pedal] = 0;
-        }
+        c.controllers[64..=69].fill(0);
         c.controllers[100] = 127;
         c.controllers[101] = 127;
         c.pitch_wheel = 8192;

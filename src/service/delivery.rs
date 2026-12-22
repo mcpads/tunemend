@@ -157,7 +157,7 @@ impl Service {
         );
         let project = input.project.clone();
         commit(response, move |writer| {
-            writer.put_document(&project, "conversion", &id, &report)
+            writer.insert_document(&project, "conversion", &id, &report)
         })
     }
     pub(super) fn export_project(&mut self, input: ExportProjectInput) -> Handled {
@@ -521,7 +521,7 @@ impl Service {
         }
         let project = input.project;
         commit(response, move |writer| {
-            writer.put_document(&project, "midi_export", &id, &plan)
+            writer.insert_document(&project, "midi_export", &id, &plan)
         })
     }
 }

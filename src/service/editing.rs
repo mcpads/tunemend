@@ -93,7 +93,7 @@ impl Service {
             edit_request: Some(request),
             composition: result,
         };
-        info.head_revision = id.clone();
+        let read_head = std::mem::replace(&mut info.head_revision, id.clone());
         let project = input.project.clone();
         let mut summary = format!(
             "{id} from {}: {} added, {} removed, {} changed notes, {} control lanes, timeline {:?}",
@@ -123,7 +123,7 @@ impl Service {
         }
         commit(response, move |writer| {
             writer.insert_revision(&project, &revision)?;
-            writer.update_project(&info, &settings)
+            writer.update_project(&info, &settings, &read_head)
         })
     }
 }

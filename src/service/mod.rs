@@ -203,6 +203,16 @@ fn commit(
     Ok((response, Some(Box::new(pending))))
 }
 
+/// Keeps a call from reporting success when its job was recorded meanwhile.
+fn refuse_recorded_job(writer: &Writer, job_id: &str) -> Result<(), StoreError> {
+    match writer.job(job_id)? {
+        None => Ok(()),
+        Some(_) => Err(StoreError(format!(
+            "job `{job_id}` was recorded by another process while this ran; nothing was stored. Retry the same call to read its recorded response"
+        ))),
+    }
+}
+
 /// Rendered file and its record, as stored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RenderRecord {
@@ -246,6 +256,8 @@ const PERCUSSION_CHANNEL: u8 = 9;
 const DEFAULT_SAMPLE_RATE: u32 = 44_100;
 const MAX_PAGE: u32 = 500;
 const DRAFTS: &str = "draft";
+/// How long a changing call waits for another process before asking for a retry.
+const CHANGE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub struct Service {
     workspace: PathBuf,
@@ -360,7 +372,38 @@ impl Service {
     pub fn set_review_base_url(&mut self, url: Option<String>) {
         self.review_base_url = url;
     }
+    /// Runs one tool. A defect that panics ends this call only.
     pub fn call(&mut self, tool: &str, arguments: Value) -> ToolResponse {
+        self.contained(tool, |service| service.run(tool, arguments))
+    }
+    fn contained(
+        &mut self,
+        tool: &str,
+        work: impl FnOnce(&mut Self) -> ToolResponse,
+    ) -> ToolResponse {
+        // `recover` drops everything a stopped call may have left half done.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(self))) {
+            Ok(response) => response,
+            Err(panic) => {
+                self.recover();
+                let detail = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("no detail");
+                ToolResponse::error(format!(
+                    "`{tool}` stopped on an internal defect: {detail}. No change to stored work was committed, though files it was exporting may be incomplete. Other calls keep working; the same arguments will likely fail again"
+                ))
+            }
+        }
+    }
+    /// Forgets state a panicking call may have left behind. Reopening the
+    /// store rolls back a transaction that did not commit.
+    pub(crate) fn recover(&mut self) {
+        self.store = None;
+        self.staged.clear();
+    }
+    fn run(&mut self, tool: &str, arguments: Value) -> ToolResponse {
         let arguments = if arguments.is_null() {
             json!({})
         } else {
@@ -397,8 +440,9 @@ impl Service {
                 format!("unknown tool `{tool}`"),
             );
         };
+        let mut _changes = None;
         if !read_only {
-            let Some(job_id) = job_id.clone() else {
+            let Some(job_id) = job_id.as_deref() else {
                 return ToolResponse::refused(
                     Code::SchemaMismatch,
                     if tool == "edit_project" {
@@ -409,22 +453,22 @@ impl Service {
                     "tools that change work need a job_id",
                 );
             };
-            if let Some(mut replay) = self.replay(tool, &job_id, &[&request_hash, &raw_hash]) {
-                if tool == "present_review"
-                    && replay.status == Status::Ok
-                    && let Some(owner) = arguments
-                        .get("project")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            arguments
-                                .get("source")
-                                .and_then(Value::as_str)
-                                .map(source_review::source_owner)
-                        })
-                {
-                    self.refresh_review_url(&mut replay, &owner);
+            let hashes = [request_hash.as_str(), raw_hash.as_str()];
+            // Finished jobs answer without waiting for other processes.
+            if let Some(replay) = self.replay_call(tool, job_id, &hashes, &arguments) {
+                return replay;
+            }
+            _changes = match Store::lock_changes(&self.workspace, CHANGE_WAIT) {
+                Ok(lock) => Some(lock),
+                Err(error) => {
+                    return ToolResponse {
+                        job_id: Some(job_id.to_owned()),
+                        ..ToolResponse::error(error.0)
+                    };
                 }
+            };
+            // Another process may have run this job during the wait.
+            if let Some(replay) = self.replay_call(tool, job_id, &hashes, &arguments) {
                 return replay;
             }
         }
@@ -443,9 +487,7 @@ impl Service {
         let record = serde_json::to_value(&response).expect("responses serialize");
         let committed = self.store_mut(true).and_then(|store| {
             store.write(|writer| {
-                if writer.job(&job_id)?.is_some() {
-                    return Ok(());
-                }
+                refuse_recorded_job(writer, &job_id)?;
                 if let Some(pending) = pending {
                     pending(writer)?;
                 }
@@ -460,14 +502,49 @@ impl Service {
             },
         }
     }
+    /// The recorded response of a repeated tool call, with a current review URL.
+    fn replay_call(
+        &mut self,
+        tool: &str,
+        job_id: &str,
+        request_hashes: &[&str],
+        arguments: &Value,
+    ) -> Option<ToolResponse> {
+        let mut replay = self.replay(tool, job_id, request_hashes)?;
+        let text = |key: &str| arguments.get(key).and_then(Value::as_str);
+        if tool == "present_review"
+            && replay.status == Status::Ok
+            && let Some(owner) = text("project")
+                .map(str::to_owned)
+                .or_else(|| text("source").map(source_review::source_owner))
+        {
+            self.refresh_review_url(&mut replay, &owner);
+        }
+        Some(replay)
+    }
     fn replay(
         &mut self,
         tool: &str,
         job_id: &str,
         request_hashes: &[&str],
     ) -> Option<ToolResponse> {
-        let store = self.store_mut(false).ok()?;
-        let record = store.job(job_id).ok()??;
+        let unreadable = |error: String| ToolResponse {
+            job_id: Some(job_id.to_owned()),
+            ..ToolResponse::error(format!(
+                "the record of job `{job_id}` cannot be read, so it was not run again: {error}"
+            ))
+        };
+        if self.store.is_none() && !Store::exists(&self.workspace) {
+            return None;
+        }
+        let store = match self.store_mut(false) {
+            Ok(store) => store,
+            Err(error) => return Some(unreadable(error.0)),
+        };
+        let record = match store.job(job_id) {
+            Ok(record) => record?,
+            Err(error) => return Some(unreadable(error.0)),
+        };
         if record.tool != tool || !request_hashes.contains(&record.request_hash.as_str()) {
             return Some(ToolResponse {
                 job_id: Some(job_id.to_owned()),
@@ -481,7 +558,10 @@ impl Service {
                 )
             });
         }
-        let mut response: ToolResponse = serde_json::from_value(record.response).ok()?;
+        let mut response: ToolResponse = match serde_json::from_value(record.response) {
+            Ok(response) => response,
+            Err(error) => return Some(unreadable(error.to_string())),
+        };
         response.replayed = true;
         Some(response)
     }
@@ -492,13 +572,14 @@ impl Service {
         Ok(self.store.as_mut().expect("opened above"))
     }
     fn store_ref(&mut self) -> Result<&mut Store, ToolResponse> {
-        self.store_mut(false).map_err(|_| {
-            ToolResponse::refused(
+        if self.store.is_none() && !Store::exists(&self.workspace) {
+            return Err(ToolResponse::refused(
                 Code::UnknownReference,
                 "/project",
                 "no projects exist in this workspace yet",
-            )
-        })
+            ));
+        }
+        Ok(self.store_mut(false)?)
     }
     fn dispatch(&mut self, tool: &str, arguments: Value) -> Handled {
         match tool {
@@ -637,6 +718,76 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panicking_call_reports_an_error_and_leaves_the_service_usable() {
+        let space =
+            std::env::temp_dir().join(format!("tunemend-service-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&space);
+        std::fs::create_dir_all(&space).unwrap();
+        let mut service = Service::new(&space);
+        let create = |project: &str| json!({"job_id": project, "project": project, "timebase": {"kind": "effect"}});
+        assert_eq!(
+            service.call("create_project", create("before")).status,
+            Status::Ok
+        );
+        let response = service.contained("render_preview", |service| {
+            service.staged.insert(("a".into(), "b".into()), Value::Null);
+            let store = service.store_mut(false).unwrap();
+            let _ = store.write(|writer| -> Result<(), StoreError> {
+                writer.put_document("before", DRAFTS, "half", &1)?;
+                panic!("broken invariant")
+            });
+            unreachable!()
+        });
+        assert_eq!(response.status, Status::Error);
+        assert!(response.summary.contains("broken invariant"));
+        assert!(service.staged.is_empty());
+        let half: Option<Value> = service
+            .store_mut(false)
+            .unwrap()
+            .reader()
+            .document("before", DRAFTS, "half")
+            .unwrap();
+        assert_eq!(half, None);
+        assert_eq!(
+            service.call("create_project", create("after")).status,
+            Status::Ok
+        );
+        drop(service);
+        let _ = std::fs::remove_dir_all(&space);
+    }
+
+    #[test]
+    fn a_newer_store_is_named_instead_of_reported_as_empty() {
+        let space =
+            std::env::temp_dir().join(format!("tunemend-service-newer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&space);
+        let directory = Store::directory_for(&space);
+        std::fs::create_dir_all(&directory).unwrap();
+        rusqlite::Connection::open(directory.join("store.sqlite3"))
+            .unwrap()
+            .pragma_update(None, "user_version", 999)
+            .unwrap();
+        let mut service = Service::new(&space);
+        for (tool, arguments) in [
+            (
+                "inspect_project",
+                json!({"project": "p", "view": "summary"}),
+            ),
+            ("inspect_project", json!({"view": "projects"})),
+            (
+                "create_project",
+                json!({"job_id": "c", "project": "p", "timebase": {"kind": "effect"}}),
+            ),
+        ] {
+            let response = service.call(tool, arguments);
+            assert_eq!(response.status, Status::Error, "{response:?}");
+            assert!(response.summary.contains("newer Tunemend"), "{response:?}");
+        }
+        drop(service);
+        let _ = std::fs::remove_dir_all(&space);
+    }
 
     #[test]
     fn every_changing_tool_has_typed_job_canonicalization() {

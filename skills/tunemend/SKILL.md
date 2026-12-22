@@ -63,6 +63,8 @@ Read only the reference needed for the next decision.
 
 Use a fresh `job_id` for each changing request; reuse it only for an exact retry. After a refusal, fix the request and use a new ID. Read a schema error's field path before retrying.
 
+If a call reports that another Tunemend process is still changing the workspace, nothing was changed; retry the same call with the same `job_id`.
+
 Every successful edit becomes the head, including a branch from an older revision. Restore the intended head after diagnostic edits before continuing or exporting.
 
 Keep edits behind the tools; do not modify the project store directly. A blocked operation is a capability or request conflict. Preserve the person's requirements and originals when choosing another capable tool, and report which tool performed the work.

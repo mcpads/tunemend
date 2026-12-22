@@ -5,8 +5,9 @@
 //! once by content hash under `objects/` and are complete before the database
 //! row that refers to them is committed.
 
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
@@ -54,10 +55,21 @@ pub struct JobRecord {
     pub response: Value,
 }
 
+/// Exclusive right to change a workspace, held until dropped. The operating
+/// system releases it when the process ends, however it ends.
+pub struct WorkspaceLock {
+    _file: File,
+}
+
 pub struct Store {
     connection: Connection,
     directory: PathBuf,
 }
+
+/// Layout of the tables and the records in them, kept in SQLite's
+/// `user_version`. Raise it when earlier builds would misread or damage newer
+/// work. Stores made up to 0.1.0 carry 0 and have the layout of version 1.
+const STORE_VERSION: i64 = 1;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS projects (
@@ -127,13 +139,51 @@ impl Store {
         std::fs::create_dir_all(directory.join("objects"))?;
         let connection = Connection::open(directory.join("store.sqlite3"))?;
         connection.busy_timeout(Duration::from_secs(10))?;
+        let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version > STORE_VERSION {
+            return Err(StoreError(format!(
+                "the work in {} was stored by a newer Tunemend (store version {version}; this build reads up to {STORE_VERSION}). Nothing was changed; update Tunemend to open it",
+                directory.display()
+            )));
+        }
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         connection.execute_batch(SCHEMA)?;
+        if version < STORE_VERSION {
+            connection.pragma_update(None, "user_version", STORE_VERSION)?;
+        }
         Ok(Self {
             connection,
             directory,
         })
+    }
+
+    /// Waits up to `wait` for other processes to finish changing the
+    /// workspace. A change reads, computes and commits under one lock, so the
+    /// IDs and project state it chose are still current when it is stored.
+    pub fn lock_changes(workspace: &Path, wait: Duration) -> StoreResult<WorkspaceLock> {
+        let directory = Self::directory_for(workspace);
+        std::fs::create_dir_all(&directory)?;
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(directory.join("changes.lock"))?;
+        let deadline = Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(WorkspaceLock { _file: file }),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(StoreError(
+                        "another Tunemend process is still changing this workspace; nothing was changed. Retry the same call with the same job_id".into(),
+                    ));
+                }
+                Err(TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
     }
 
     pub fn object_path(&self, hash: &str) -> PathBuf {
@@ -350,15 +400,29 @@ impl Writer<'_> {
         Ok(())
     }
 
-    pub fn update_project(&self, info: &ProjectInfo, settings: &Value) -> StoreResult<()> {
-        self.connection().execute(
-            "UPDATE projects SET info = ?2, settings = ?3 WHERE id = ?1",
+    /// Replaces the project record read while its head was `read_head`.
+    pub fn update_project(
+        &self,
+        info: &ProjectInfo,
+        settings: &Value,
+        read_head: &str,
+    ) -> StoreResult<()> {
+        let updated = self.connection().execute(
+            "UPDATE projects SET info = ?2, settings = ?3
+             WHERE id = ?1 AND json_extract(info, '$.head_revision') = ?4",
             params![
                 info.name,
                 serde_json::to_string(info)?,
-                settings.to_string()
+                settings.to_string(),
+                read_head
             ],
         )?;
+        if updated == 0 {
+            return Err(StoreError(format!(
+                "the head of `{}` changed while this ran; nothing was stored. Inspect the project and retry",
+                info.name
+            )));
+        }
         Ok(())
     }
 
@@ -371,6 +435,23 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Adds a numbered record, refusing to replace one that already has its ID.
+    pub fn insert_document<T: Serialize>(
+        &self,
+        project: &str,
+        collection: &str,
+        id: &str,
+        body: &T,
+    ) -> StoreResult<()> {
+        if self.document::<Value>(project, collection, id)?.is_some() {
+            return Err(StoreError(format!(
+                "`{id}` was stored by another process while this ran; nothing was stored. Retry the same call"
+            )));
+        }
+        self.put_document(project, collection, id, body)
+    }
+
+    /// Stores a record, replacing the body of an existing one.
     pub fn put_document<T: Serialize>(
         &self,
         project: &str,
@@ -397,5 +478,98 @@ impl Writer<'_> {
             params![project, collection, id],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workspace(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("tunemend-store-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_held_change_lock_refuses_others_until_dropped() {
+        let space = workspace("lock");
+        let held = Store::lock_changes(&space, Duration::ZERO).unwrap();
+        let refused = Store::lock_changes(&space, Duration::from_millis(50));
+        assert!(refused.is_err_and(|e| e.0.contains("same job_id")));
+        drop(held);
+        Store::lock_changes(&space, Duration::ZERO).unwrap();
+        let _ = std::fs::remove_dir_all(&space);
+    }
+
+    #[test]
+    fn store_versions_are_stamped_and_newer_ones_refused_unchanged() {
+        let space = workspace("version");
+        let set = |version: i64| {
+            let store = Store::open(&space, true).unwrap();
+            store
+                .connection
+                .pragma_update(None, "user_version", version)
+                .unwrap();
+        };
+        let read = || {
+            Connection::open(Store::directory_for(&space).join("store.sqlite3"))
+                .unwrap()
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        // A store without a version, as 0.1.0 made it, opens and gains one.
+        set(0);
+        drop(Store::open(&space, false).unwrap());
+        assert_eq!(read(), STORE_VERSION);
+        set(STORE_VERSION + 1);
+        let refused = Store::open(&space, true);
+        assert!(refused.is_err_and(|e| e.0.contains("newer Tunemend")));
+        assert_eq!(read(), STORE_VERSION + 1);
+        let _ = std::fs::remove_dir_all(&space);
+    }
+
+    #[test]
+    fn numbered_records_and_project_heads_are_not_overwritten() {
+        let space = workspace("insert");
+        let mut store = Store::open(&space, true).unwrap();
+        let mut info = ProjectInfo {
+            name: "p".into(),
+            timebase: crate::composition::Timebase::Effect,
+            head_revision: "r1".into(),
+            brief: None,
+            midi_source: None,
+        };
+        let settings = Value::Null;
+        store
+            .write(|w| {
+                w.insert_project(&info, &settings)?;
+                w.insert_document("p", "render", "render-1", &1)
+            })
+            .unwrap();
+        assert!(
+            store
+                .write(|w| w.insert_document("p", "render", "render-1", &2))
+                .is_err()
+        );
+        let kept: Option<u32> = store.reader().document("p", "render", "render-1").unwrap();
+        assert_eq!(kept, Some(1));
+
+        info.head_revision = "r2".into();
+        store
+            .write(|w| w.update_project(&info, &settings, "r1"))
+            .unwrap();
+        info.head_revision = "r1".into();
+        assert!(
+            store
+                .write(|w| w.update_project(&info, &settings, "r1"))
+                .is_err()
+        );
+        let stored = store.reader().project("p").unwrap().unwrap().0;
+        assert_eq!(stored.head_revision, "r2");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&space);
     }
 }

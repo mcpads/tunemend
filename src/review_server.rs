@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::extract::{Path as UrlPath, State};
 use axum::http::{Request, StatusCode};
@@ -24,6 +24,17 @@ pub const SERVER_FILE: &str = "review-server.json";
 
 pub type SharedService = Arc<Mutex<Service>>;
 
+/// Locks the shared service. After a panic under the lock, it drops what that
+/// work left behind so later calls and the listening screen keep working.
+pub fn lock_service(service: &SharedService) -> MutexGuard<'_, Service> {
+    service.lock().unwrap_or_else(|poisoned| {
+        service.clear_poison();
+        let mut guard = poisoned.into_inner();
+        guard.recover();
+        guard
+    })
+}
+
 #[derive(Deserialize)]
 struct DraftBody {
     #[serde(default)]
@@ -41,7 +52,7 @@ async fn with_service<T: Send + 'static>(
     service: SharedService,
     work: impl FnOnce(&mut Service) -> T + Send + 'static,
 ) -> T {
-    tokio::task::spawn_blocking(move || work(&mut service.lock().expect("service lock")))
+    tokio::task::spawn_blocking(move || work(&mut lock_service(&service)))
         .await
         .expect("service task")
 }
@@ -126,8 +137,7 @@ pub fn router(service: SharedService) -> Router {
                         .await
                         {
                             Ok(response) => response.into_response(),
-                            Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
-                                .into_response(),
+                            Err(never) => match never {},
                         },
                         None => StatusCode::NOT_FOUND.into_response(),
                     }
@@ -157,4 +167,24 @@ pub fn running_server_url(workspace: &Path) -> Option<String> {
     let address: SocketAddr = url.trim_start_matches("http://").parse().ok()?;
     std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(300)).ok()?;
     Some(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_under_the_lock_does_not_block_later_calls() {
+        let service: SharedService = Arc::new(Mutex::new(Service::new(std::env::temp_dir())));
+        let held = service.clone();
+        let stopped = std::thread::spawn(move || {
+            let _guard = lock_service(&held);
+            panic!("work under the lock");
+        });
+        assert!(stopped.join().is_err());
+        assert!(service.is_poisoned());
+        let response = lock_service(&service).call("get_capabilities", json!({}));
+        assert_eq!(response.status, Status::Ok);
+        assert!(!service.is_poisoned());
+    }
 }

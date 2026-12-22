@@ -242,10 +242,11 @@ impl Service {
     }
     pub(super) fn update_brief(&mut self, input: UpdateBriefInput) -> Handled {
         let (mut info, settings) = self.project(&input.project)?;
+        let read_head = info.head_revision.clone();
         info.brief = Some(input.brief);
         let response = ToolResponse::ok("brief updated", json!({"brief": info.brief}));
         commit(response, move |writer| {
-            writer.update_project(&info, &settings)
+            writer.update_project(&info, &settings, &read_head)
         })
     }
     pub(super) fn set_head(&mut self, input: SetHeadInput) -> Handled {
@@ -256,8 +257,9 @@ impl Service {
             format!("head is now {} (was {previous})", revision.id),
             json!({"project": input.project, "head_revision": revision.id, "previous_head": previous}),
         );
+        let read_head = previous;
         commit(response, move |writer| {
-            writer.update_project(&info, &settings)
+            writer.update_project(&info, &settings, &read_head)
         })
     }
     pub(super) fn import_project(&mut self, input: ImportProjectInput) -> Handled {

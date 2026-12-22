@@ -45,7 +45,7 @@ Saved work lives in `.tunemend/`. An existing `.retro-midi/` store is reused if 
 
 ## Source builds
 
-For an authorized source build, use the selected checkout/commit or an existing published tag from `https://github.com/mcpads/tunemend`. Record the commit and executable hash; `--version` alone does not identify a development build. Install stable Rust and the host C build tools for bundled SQLite (Xcode Command Line Tools on macOS, MSVC on Windows, distribution build tools on Linux).
+For an authorized source build, use the selected checkout/commit or an existing published tag from `https://github.com/mcpads/tunemend`. Record the commit and executable hash; `--version` alone does not identify a development build. Install Rust through rustup, which selects the version pinned in `rust-toolchain.toml`, and the host C build tools for bundled SQLite (Xcode Command Line Tools on macOS, MSVC on Windows, distribution build tools on Linux).
 
 On Unix, `scripts/install.sh <prefix>` builds the binary and installs the complete skill under `<prefix>/share/tunemend/skills/`. Alternatively, run `cargo build --release --locked`, install `target/release/tunemend` (`tunemend.exe` on Windows), and copy `skills/tunemend/`. For this route, compare `--version` with the checkout’s Cargo package version, not a nonexistent release tag; verify the installed client calls as above. Other architectures require their own build and checks.
 

@@ -538,7 +538,7 @@ impl Service {
         let project = input.project;
         commit(response, move |writer| {
             for record in &records {
-                writer.put_document(&project, "render", &record.render.id, record)?;
+                writer.insert_document(&project, "render", &record.render.id, record)?;
             }
             Ok(())
         })

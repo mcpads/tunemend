@@ -236,10 +236,7 @@ struct ComposerServer {
 impl ComposerServer {
     /// Starts the listening screen inside this process the first time it is needed.
     async fn review_url(&self) -> Option<String> {
-        let workspace = self
-            .service
-            .lock()
-            .expect("service lock")
+        let workspace = review_server::lock_service(&self.service)
             .workspace()
             .to_path_buf();
         if let Some(url) = review_server::running_server_url(&workspace) {
@@ -301,14 +298,11 @@ impl ServerHandler for ComposerServer {
         let arguments = Value::Object(request.arguments.unwrap_or_default());
         if name == "present_review" {
             let url = self.review_url().await;
-            self.service
-                .lock()
-                .expect("service lock")
-                .set_review_base_url(url);
+            review_server::lock_service(&self.service).set_review_base_url(url);
         }
         let service = self.service.clone();
         let response: ToolResponse = tokio::task::spawn_blocking(move || {
-            service.lock().expect("service lock").call(&name, arguments)
+            review_server::lock_service(&service).call(&name, arguments)
         })
         .await
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
