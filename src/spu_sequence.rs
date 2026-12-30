@@ -7,10 +7,11 @@
 //! documented; every reading used here is declared in the report.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 use crate::psx_seq::{Kind, Sequence};
 use crate::spu_voice::{OUTPUT_RATE, Voice};
-use crate::vab::{PROGRAM_TABLE, TONE_BYTES, Vab};
+use crate::vab::{PROGRAM_TABLE, RegionReading, TONE_BYTES, Vab};
 
 /// SPU hardware voices.
 pub const SPU_VOICES: usize = 24;
@@ -56,6 +57,8 @@ pub struct Options {
     pub max_seconds: u32,
     pub tail_seconds: f64,
     pub overflow: Overflow,
+    /// Declared readings of VAG regions the bank bytes leave open.
+    pub vag_readings: Vec<RegionReading>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -87,7 +90,8 @@ struct Tone<'a> {
     adsr1: u16,
     adsr2: u16,
     vag: usize,
-    region: Option<&'a [u8]>,
+    /// The region a voice plays, or why it does not decode.
+    region: Result<&'a [u8], String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -149,8 +153,11 @@ fn pitch_of(tone: &Tone, key: u8, bend: u16) -> (u16, bool) {
     (value, exact > 0x3FFF as f64)
 }
 
+/// Regions played under declared readings, by VAG.
+type Readings = BTreeMap<usize, Vec<u8>>;
+
 /// Tones of each program with tones, in tone order.
-fn tones(vab: &Vab) -> Vec<Vec<Tone<'_>>> {
+fn tones<'a>(vab: &'a Vab, readings: &'a Readings) -> Vec<Vec<Tone<'a>>> {
     let mut by_program: Vec<Vec<Tone>> = (0..crate::vab::PROGRAMS).map(|_| Vec::new()).collect();
     for &program in &vab.tone_programs {
         let count = vab.header[PROGRAM_TABLE + program * 16] as usize;
@@ -160,10 +167,12 @@ fn tones(vab: &Vab) -> Vec<Vec<Tone<'_>>> {
             };
             let t = &vab.header[at..at + TONE_BYTES];
             let vag = u16::from_le_bytes([t[0x16], t[0x17]]) as usize;
-            let region = vab
-                .region_bytes(vag)
-                .ok()
-                .filter(|r| crate::vab::stream_of(r, vab.regions[vag].start).is_ok());
+            let region = match readings.get(&vag) {
+                Some(played) => Ok(played.as_slice()),
+                None => vab
+                    .region_bytes(vag)
+                    .and_then(|r| crate::vab::stream_of(r, vab.regions[vag].start).map(|_| r)),
+            };
             by_program[program].push(Tone {
                 program,
                 tone,
@@ -231,7 +240,20 @@ pub fn render(seq: &Sequence, vab: &Vab, options: &Options) -> Result<Rendered, 
         return Err(plain("resolution 0 has no tick duration".into()));
     }
     let max_samples = options.max_seconds as usize * OUTPUT_RATE as usize;
-    let tones = tones(vab);
+    let mut readings = Readings::new();
+    let mut reading_reports = Vec::new();
+    for reading in &options.vag_readings {
+        let vag = reading.vag;
+        let (played, report) = vab
+            .region_bytes(vag)
+            .and_then(|region| crate::vab::read_region(region, reading))
+            .map_err(|e| plain(format!("vag_readings for VAG {vag}: {e}")))?;
+        if readings.insert(vag, played).is_some() {
+            return Err(plain(format!("vag_readings names VAG {vag} twice")));
+        }
+        reading_reports.push(report);
+    }
+    let tones = tones(vab, &readings);
     let master_volume = vab.header[0x18] as f32 / 127.0;
     let master_pan = vab.header[0x19] as i32 - 64;
     let program_volume = |p: usize| vab.header[PROGRAM_TABLE + p * 16 + 1] as f32 / 127.0;
@@ -319,13 +341,16 @@ pub fn render(seq: &Sequence, vab: &Vab, options: &Options) -> Result<Rendered, 
                 }
                 for i in candidates {
                     let tone = &tones[program][i];
-                    let Some(region) = tone.region else {
-                        counts.skipped_notes += 1;
-                        if counts.skipped_list.len() < LISTED {
-                            counts.skipped_list.push(json!({"event": index, "offset": e.offset, "channel": ch_index, "program": program, "key": key,
-                                "tone": i, "vag": tone.vag, "reason": "the tone's VAG region does not decode"}));
+                    let region = match &tone.region {
+                        Ok(region) => *region,
+                        Err(why) => {
+                            counts.skipped_notes += 1;
+                            if counts.skipped_list.len() < LISTED {
+                                counts.skipped_list.push(json!({"event": index, "offset": e.offset, "channel": ch_index, "program": program, "key": key,
+                                "tone": i, "vag": tone.vag, "reason": "the tone's VAG region does not decode", "detail": why}));
+                            }
+                            continue;
                         }
-                        continue;
                     };
                     if voices.len() >= SPU_VOICES {
                         counts.overflow += 1;
@@ -544,7 +569,7 @@ pub fn render(seq: &Sequence, vab: &Vab, options: &Options) -> Result<Rendered, 
         .iter()
         .chain(right.iter())
         .fold(0f32, |m, v| m.max(v.abs()));
-    let report = json!({
+    let mut report = json!({
         "output_rate": OUTPUT_RATE,
         "channels": 2,
         "samples": left.len(),
@@ -579,6 +604,9 @@ pub fn render(seq: &Sequence, vab: &Vab, options: &Options) -> Result<Rendered, 
         "voice_readings": crate::spu_voice::READINGS,
         "not_modelled": "the sound library's tick rate, voice priority and allocation, key and volume arithmetic, reverb (settings are reported), vibrato, portamento, tone attribute and uninterpreted NRPNs (refused), bank switching (refused), SPU mixing and DAC",
     });
+    if !reading_reports.is_empty() {
+        report["vag_readings"] = json!(reading_reports);
+    }
     Ok(Rendered {
         left,
         right,
@@ -640,6 +668,7 @@ mod tests {
                 max_seconds: 30,
                 tail_seconds: 0.5,
                 overflow,
+                vag_readings: vec![],
             },
         )
     }
@@ -648,7 +677,8 @@ mod tests {
     fn notes_start_voices_and_timing_follows_tempo() {
         let vab = bank();
         let program = vab.tone_programs[0] as u8;
-        let tone = &tones(&vab)[program as usize][0];
+        let readings = Readings::new();
+        let tone = &tones(&vab, &readings)[program as usize][0];
         let key = tone.min;
         // Half a second at 120 BPM, 480 ticks per quarter: 480 ticks.
         let score = [
@@ -665,13 +695,14 @@ mod tests {
     fn voice_limit_refuses_or_drops() {
         let vab = bank();
         let program = vab.tone_programs[0] as u8;
-        let tone = &tones(&vab)[program as usize][0];
+        let readings = Readings::new();
+        let tone = &tones(&vab, &readings)[program as usize][0];
         let mut score = vec![0x00, 0xC0, program];
         for i in 0..25u8 {
             score.extend([0x00, 0x90, tone.min, 0x40 + i]);
         }
         score.extend([0x10, 0xFF, 0x2F, 0x00]);
-        let layered = tones(&vab)[program as usize]
+        let layered = tones(&vab, &Readings::new())[program as usize]
             .iter()
             .filter(|t| (t.min..=t.max).contains(&tone.min))
             .count();
@@ -689,7 +720,7 @@ mod tests {
     fn loops_jump_back_and_attribute_nrpn_refuses() {
         let vab = bank();
         let program = vab.tone_programs[0] as u8;
-        let key = tones(&vab)[program as usize][0].min;
+        let key = tones(&vab, &Readings::new())[program as usize][0].min;
         let score = [
             0x00, 0xC0, program, 0x00, 0xB0, 99, 20, 0x00, 0x06, 127, // loop start, endless
             0x00, 0x90, key, 0x50, 0x83, 0x60, key, 0x00, // 480 ticks

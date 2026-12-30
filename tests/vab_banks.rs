@@ -738,3 +738,31 @@ fn a_dropped_loop_start_flag_on_a_one_shot_is_named_and_judged_unplayed() {
     assert_eq!(replaced["transfer"]["total_size"]["updated"], false);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn tone_audition_accepts_a_declared_loop_and_reserved_shifts() {
+    let root = workspace("readings");
+    let mut s = Service::new(&root);
+    let mut open = loop_region();
+    open[2 * 16 + 1] = 0; // drop the loop-start flag
+    open[3 * 16] = 0x1D; // reserved shift 13
+    let mut plain = loop_region();
+    plain[3 * 16] = 0x19; // shift 9
+    let (h, b) = bank(&[one_shot_region(), open]);
+    let bank_open = separate(&mut s, &root, "open", &h, &b);
+    let (h, b) = bank(&[one_shot_region(), plain]);
+    let bank_plain = separate(&mut s, &root, "plain", &h, &b);
+    let request = |job: &str, bank: &str| json!({"job_id": job, "bank": bank, "program": 0, "tone": 1, "note": 72, "key_on_samples": 2000, "release_samples": 500});
+    let (location, _) = refusal(&mut s, "render_vab_tone", request("open", &bank_open));
+    assert_eq!(location, "/tone");
+    let mut declared = request("declared", &bank_open);
+    declared["loop_offset"] = json!(32);
+    declared["reserved_shift_as_9"] = json!(true);
+    let declared = call(&mut s, "render_vab_tone", declared);
+    assert_eq!(declared["vag_reading"]["loop_offset"], 32);
+    assert_eq!(declared["vag_reading"]["reserved_shift_blocks"], 1);
+    // The same audio as a bank that stores what was declared.
+    let stored = call(&mut s, "render_vab_tone", request("stored", &bank_plain));
+    assert_eq!(declared["wav"]["sha256"], stored["wav"]["sha256"]);
+    assert!(stored.get("vag_reading").is_none());
+}

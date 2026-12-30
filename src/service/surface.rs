@@ -17,7 +17,7 @@ pub fn operation_group(name: &str) -> Option<&'static str> {
         "load_midi" | "inspect_midi" | "export_midi_source" | "compare_midi" | "analyze_midi"
         | "import_midi" => "midi",
         "update_brief" | "set_head" | "compare_revisions" | "import_project" => "project",
-        "render_batch" | "measure_audio" | "compare_audio" => "audio",
+        "render_batch" | "discard_render_audio" | "measure_audio" | "compare_audio" => "audio",
         "read_feedback" | "record_feedback" => "feedback",
         "prepare_sample" | "inspect_sample" | "export_sample" => "sample",
         "attach_observation" | "inspect_observation" | "export_observation" => "observation",
@@ -70,7 +70,7 @@ const GROUPS: &[(&str, &str)] = &[
     ),
     (
         "audio",
-        "Render stems and regions, measure audio or compare recordings.",
+        "Render stems and regions, measure audio, compare recordings or free render storage.",
     ),
     (
         "feedback",
@@ -121,6 +121,102 @@ pub fn surface_definitions() -> Vec<ToolDefinition> {
     result
 }
 
+/// Input types too large to advertise with every session: the type, its owner
+/// and what the listed tools say in its place.
+const DETAILS: &[(&str, &str, &str)] = &[
+    (
+        "Mix",
+        "create_project",
+        "Mixer: strips, buses, sends, effects, instruments, clips and automation. Setting it later with edit_project is usually simpler.",
+    ),
+    (
+        "VoiceInstrument",
+        "edit_project",
+        "Chip instrument, by `kind`: psg (a NES or Game Boy channel, such as {\"kind\":\"psg\",\"channel\":\"nes_pulse\"}; no saved data), snes_brr (S-DSP sample) or fm (OPN patch).",
+    ),
+    (
+        "Processor",
+        "edit_project",
+        "Effect settings, by `kind`: eq, compressor, limiter, delay, reverb or snes_echo.",
+    ),
+    (
+        "AudioClip",
+        "edit_project",
+        "A range of a retained WAV placed on a voice's timeline.",
+    ),
+    (
+        "ClipUpdate",
+        "edit_project",
+        "The fields of an audio clip to replace.",
+    ),
+];
+
+/// `value` with only the definitions it still refers to.
+fn with_reachable(mut value: Value, definitions: &serde_json::Map<String, Value>) -> Value {
+    fn names(value: &Value, found: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(name) = map
+                    .get("$ref")
+                    .and_then(Value::as_str)
+                    .and_then(|r| r.strip_prefix("#/$defs/"))
+                {
+                    found.push(name.to_owned());
+                }
+                map.values().for_each(|v| names(v, found));
+            }
+            Value::Array(items) => items.iter().for_each(|v| names(v, found)),
+            _ => {}
+        }
+    }
+    let mut kept = serde_json::Map::new();
+    let mut waiting = Vec::new();
+    names(&value, &mut waiting);
+    while let Some(name) = waiting.pop() {
+        if let Some(definition) = definitions.get(&name).filter(|_| !kept.contains_key(&name)) {
+            names(definition, &mut waiting);
+            kept.insert(name, definition.clone());
+        }
+    }
+    if !kept.is_empty() {
+        value["$defs"] = Value::Object(kept);
+    }
+    value
+}
+
+fn take_definitions(schema: &mut Value) -> serde_json::Map<String, Value> {
+    match schema.as_object_mut().and_then(|s| s.remove("$defs")) {
+        Some(Value::Object(definitions)) => definitions,
+        _ => Default::default(),
+    }
+}
+
+/// The input schema an MCP listing carries: exact but for the [`DETAILS`]
+/// types, which become a line that says where their schema is.
+pub fn advertised_schema(definition: &ToolDefinition) -> Value {
+    let mut schema = serde_json::to_value(&definition.input_schema).expect("schema serializes");
+    let mut definitions = take_definitions(&mut schema);
+    for (name, _, summary) in DETAILS {
+        if let Some(detail) = definitions.get_mut(*name) {
+            *detail = json!({"type": "object", "description": format!(
+                "{summary} Fields: project with operation=describe, select={name}.")});
+        }
+    }
+    with_reachable(schema, &definitions)
+}
+
+/// The exact schema of a [`DETAILS`] type.
+fn detail_schema(name: &str) -> Option<Value> {
+    let (name, owner, _) = DETAILS.iter().find(|(n, _, _)| *n == name)?;
+    let tool = tool_definitions().into_iter().find(|d| d.name == *owner)?;
+    let mut schema = serde_json::to_value(tool.input_schema).ok()?;
+    let definitions = take_definitions(&mut schema);
+    Some(with_reachable(
+        definitions.get(*name)?.clone(),
+        &definitions,
+    ))
+}
+
 impl Service {
     pub(super) fn route(&mut self, tool: &str, arguments: &Value) -> Option<ToolResponse> {
         if !GROUPS.iter().any(|(name, _)| *name == tool) {
@@ -149,6 +245,12 @@ impl Service {
                 ));
             }
             if let Some(select) = input.select {
+                if let Some(schema) = detail_schema(&select).filter(|_| group == "project") {
+                    return Ok(ToolResponse::ok(
+                        "input type schema",
+                        json!({"tool": group, "type": select, "schema": schema}),
+                    ));
+                }
                 let d = definitions
                     .iter()
                     .find(|d| d.name == select)
@@ -167,15 +269,21 @@ impl Service {
                     }),
                 ));
             }
-            return Ok(ToolResponse::ok(
-                "available operations",
-                json!({
-                    "tool":group, "operations":definitions.iter().map(|d| json!({
-                        "operation":d.name,"description":d.description,"read_only":d.read_only
-                    })).collect::<Vec<_>>(),
-                    "next":"Call this tool with operation=describe and select=<operation> for its schema; execute with operation=<operation> and arguments={...}."
-                }),
-            ));
+            let mut listing = json!({
+                "tool":group, "operations":definitions.iter().map(|d| json!({
+                    "operation":d.name,"description":d.description,"read_only":d.read_only
+                })).collect::<Vec<_>>(),
+                "next":"Call this tool with operation=describe and select=<operation> for its schema; execute with operation=<operation> and arguments={...}."
+            });
+            if group == "project" {
+                listing["input_types"] = DETAILS
+                    .iter()
+                    .map(|(name, owner, summary)| {
+                        json!({"select": name, "used_by": owner, "description": summary})
+                    })
+                    .collect();
+            }
+            return Ok(ToolResponse::ok("available operations", listing));
         }
         if input.select.is_some() {
             return Err(ToolResponse::refused(

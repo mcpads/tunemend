@@ -11,8 +11,8 @@ its own models; no emulator or player is needed.
 
 1. Call `load_instrument_source` with the file path. Every byte is retained,
    whatever the file contains; `discovery.formats` names `vgm` when the file
-   starts with the VGM identifier. A `.vgz` file is gzip-compressed: retain it
-   as it is, and load a decompressed `.vgm` copy for interpretation.
+   starts with the VGM identifier. A gzip-compressed `.vgz` file works the
+   same way; offsets then count within the decompressed VGM.
 2. Call `inspect_vgm` with the `source` ID:
    - `view: "summary"`: version, chip clocks, the PSG settings the header
      declares (`psg.config`, with authority for each), counted and declared
@@ -160,7 +160,8 @@ operation:
 
 - `copy` with `family` (`sn76489`, `ay8910`, `gb_dmg` or `nes_apu`, declared
   by the header) and at least one change: `transpose_semitones` (-48..48,
-  optionally `transpose_channels`; tone channels only), `mute_channels`,
+  optionally `transpose_channels`; tone channels only), `mute_channels` (NES
+  channel 4 also silences PCM played through `$4011`; read `context_changes`),
   `clock_hz` (with `keep_pitch`, default true, which rewrites periods so pitch
   stays), or `variant` (`sega`/`sn76489`, `ay8910`/`ym2149`, `nes_apu`/
   `nes_apu_pal` for the NTSC or PAL clock and tables). Commands of other chips

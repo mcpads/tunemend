@@ -183,14 +183,7 @@ impl Service {
                     ));
                 }
                 let path = store.object_path(&record.object);
-                let bytes = std::fs::read(&path).map_err(|e| {
-                    ToolResponse::error(format!("the stored render file is unavailable: {e}"))
-                })?;
-                if sha256_hex(&bytes) != record.object {
-                    return Err(ToolResponse::error(format!(
-                        "the stored file of `{render}` does not match its hash"
-                    )));
-                }
+                let bytes = record.audio(store)?;
                 let description = json!({"kind": "render", "project": project, "render": render,
                     "revision": record.render.revision, "layout": record.render.layout,
                     "voices": record.render.voices, "path": path.display().to_string()});

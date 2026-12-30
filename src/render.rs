@@ -34,6 +34,8 @@ pub type ChipInstruments = BTreeMap<String, ChipInstrument>;
 
 /// The decay after the content ends is cut at this length and reported.
 pub const MAX_TAIL_SECONDS: u32 = 3;
+/// Longest content rendered, checked before any audio is allocated.
+pub const MAX_CONTENT_SECONDS: u32 = 1800;
 /// The tail ends once a 10 ms block stays below this peak (about -80 dBFS).
 const SILENCE_PEAK: f32 = 1.0e-4;
 const PERCUSSION_CHANNEL: u8 = 9;
@@ -47,6 +49,8 @@ pub struct RenderedAudio {
     pub content_samples: u64,
     /// The decay was still audible when the tail reached [`MAX_TAIL_SECONDS`].
     pub tail_truncated: bool,
+    /// Held notes the built-in synthesizer dropped at its voice limit.
+    pub cut_notes: u64,
     /// Stems captured beside this mixdown, each as long as it.
     pub stems: Vec<StemAudio>,
     /// With pre-master stems, the master input they sum to.
@@ -57,6 +61,10 @@ pub struct RenderedAudio {
 pub enum RenderError {
     SoundFont(String),
     TooManyVoices(usize),
+    /// The layout plays more than [`MAX_CONTENT_SECONDS`].
+    TooLong,
+    /// Two passes, which a loop file is cut from, are longer than that.
+    LoopTooLong,
     UnknownVoice(String),
     Synthesizer(String),
     Midi(String),
@@ -92,6 +100,14 @@ impl std::fmt::Display for RenderError {
                 f,
                 "{count} voices need more than the 15 melodic MIDI channels"
             ),
+            Self::TooLong => write!(
+                f,
+                "the layout plays more than {MAX_CONTENT_SECONDS} seconds; use fewer loop passes or an excerpt, or shorten the playback end"
+            ),
+            Self::LoopTooLong => write!(
+                f,
+                "a loop file is cut from two passes, and the introduction with two passes plays more than {MAX_CONTENT_SECONDS} seconds; render the loop region as an excerpt instead, whose end does not ring over its start"
+            ),
             Self::UnknownVoice(voice) => write!(f, "voice `{voice}` does not exist"),
             Self::Synthesizer(error) => write!(f, "the synthesizer could not start: {error}"),
             Self::Instrument(diagnostic) | Self::Clip(diagnostic) => {
@@ -104,6 +120,110 @@ impl std::fmt::Display for RenderError {
 /// Sample index of an exact time: the first sample at or after it.
 pub fn sample_at(seconds: Rational, sample_rate: u32) -> u64 {
     (seconds * i128::from(sample_rate)).ceil().to_integer() as u64
+}
+
+const TWO_PASSES: RenderLayout = RenderLayout::Full { loop_passes: 2 };
+
+/// Renders [`RenderLayout::Loop`] with `render`, which plays a layout: enough
+/// passes for every decay of the loop's end to die away, cut to the last one.
+fn render_loop<T>(
+    timebase: Timebase,
+    composition: &Composition,
+    render: impl Fn(&RenderLayout) -> Result<(RenderedAudio, T), RenderError>,
+) -> Result<(RenderedAudio, T), RenderError> {
+    let seconds = |loop_passes| {
+        let layout = RenderLayout::Full { loop_passes };
+        content_seconds(timebase, composition, &layout)
+    };
+    let (mut audio, mut rest) = render(&TWO_PASSES).map_err(|error| match error {
+        RenderError::TooLong => RenderError::LoopTooLong,
+        other => other,
+    })?;
+    let pass = seconds(2) - seconds(1);
+    let tail = Rational::new(
+        audio.left.len() as i128 - i128::from(audio.content_samples),
+        audio.sample_rate.into(),
+    );
+    // A tail that was still sounding at its limit needs far longer than that.
+    let tail = if audio.tail_truncated {
+        tail * 10
+    } else {
+        tail
+    };
+    let mut passes = 2;
+    // A decay longer than one pass also rings over the passes after the next.
+    if composition.playback.loop_start.is_some() && tail > pass {
+        let limit = Rational::from_integer(MAX_CONTENT_SECONDS.into());
+        let fitting = ((limit - seconds(1)) / pass).floor().to_integer() + 1;
+        passes = ((tail / pass).ceil().to_integer() + 2).min(fitting) as u32;
+        if passes > 2 {
+            let layout = RenderLayout::Full {
+                loop_passes: passes,
+            };
+            (audio, rest) = render(&layout)?;
+        }
+    }
+    keep_last_pass(&mut audio, timebase, composition, passes);
+    Ok((audio, rest))
+}
+
+/// Cuts a render of `passes` loop passes down to the last one.
+fn keep_last_pass(
+    audio: &mut RenderedAudio,
+    timebase: Timebase,
+    composition: &Composition,
+    passes: u32,
+) {
+    let at = |loop_passes| {
+        let layout = RenderLayout::Full { loop_passes };
+        let seconds = content_seconds(timebase, composition, &layout);
+        sample_at(seconds, audio.sample_rate) as usize
+    };
+    // The length of the second pass, so it does not depend on `passes`.
+    let start = at(passes - 1);
+    let pass = start..(start + at(2) - at(1)).min(audio.left.len());
+    let keep = |side: &mut Vec<f32>| {
+        side.truncate(pass.end);
+        side.drain(..pass.start);
+    };
+    keep(&mut audio.left);
+    keep(&mut audio.right);
+    for stem in &mut audio.stems {
+        keep(&mut stem.left);
+        keep(&mut stem.right);
+    }
+    audio.pre_master_mix.iter_mut().flatten().for_each(keep);
+    audio.content_samples = pass.len() as u64;
+    audio.tail_truncated = false;
+}
+
+/// The samples a player repeats to hear a render's loop return: the last pass
+/// of a render with two or more, which starts with the decays of its own end.
+pub fn repeated_samples(
+    timebase: Timebase,
+    composition: &Composition,
+    layout: &RenderLayout,
+    sample_rate: u32,
+) -> Option<[u64; 2]> {
+    let at = |loop_passes| {
+        let layout = RenderLayout::Full { loop_passes };
+        sample_at(content_seconds(timebase, composition, &layout), sample_rate)
+    };
+    composition.playback.loop_start?;
+    match *layout {
+        RenderLayout::Full { loop_passes } if loop_passes > 1 => {
+            Some([at(loop_passes - 1), at(loop_passes)])
+        }
+        RenderLayout::Loop => Some([0, at(2) - at(1)]),
+        _ => None,
+    }
+}
+
+fn check_length(content: Rational) -> Result<(), RenderError> {
+    if content > Rational::from_integer(MAX_CONTENT_SECONDS.into()) {
+        return Err(RenderError::TooLong);
+    }
+    Ok(())
 }
 
 /// Renders a checked composition. `voices` limits the render to some voices.
@@ -169,6 +289,21 @@ pub fn render_with_sources(
     clips: &ClipSources,
     capture: Option<&StemCapture>,
 ) -> Result<(RenderedAudio, SourceReports), RenderError> {
+    if *layout == RenderLayout::Loop {
+        return render_loop(timebase, composition, |layout| {
+            render_with_sources(
+                timebase,
+                composition,
+                layout,
+                voices,
+                sound_font,
+                sample_rate,
+                instruments,
+                clips,
+                capture,
+            )
+        });
+    }
     let effects = composition
         .control_lanes
         .iter()
@@ -191,32 +326,45 @@ pub fn render_with_sources(
         }
         None => composition.voices.iter().map(|v| v.id.as_str()).collect(),
     };
-    let channels = (0..16u8).filter(|c| *c != PERCUSSION_CHANNEL);
-    if selected.len() > channels.clone().count() {
-        return Err(RenderError::TooManyVoices(selected.len()));
-    }
-    let assignments: Vec<VoiceAssignment> = selected
-        .iter()
-        .zip(channels)
-        .map(|(voice, channel)| VoiceAssignment {
+    let is_percussion = |voice: &str| {
+        composition
+            .voices
+            .iter()
+            .any(|v| v.id == voice && v.percussion)
+    };
+    let drums = selected.iter().filter(|v| is_percussion(v)).count();
+    let mut melodic = (0..16u8).filter(|c| *c != PERCUSSION_CHANNEL);
+    let mut percussion = (PERCUSSION_CHANNEL..=u8::MAX).step_by(16);
+    let mut assignments: Vec<VoiceAssignment> = Vec::new();
+    for voice in &selected {
+        // The synthesizer reads the low four bits, so every percussion voice
+        // plays the kit while its events stay apart from the others'.
+        let channel = if is_percussion(voice) {
+            percussion.next()
+        } else {
+            melodic.next()
+        };
+        let Some(channel) = channel else {
+            return Err(RenderError::TooManyVoices(selected.len()));
+        };
+        assignments.push(VoiceAssignment {
             voice: voice.to_string(),
             track: voice.to_string(),
             channel,
             port: None,
-        })
-        .collect();
+        });
+    }
 
     let (played, played_layout) = match *layout {
         RenderLayout::Excerpt { start, end } => (
             excerpt(composition, start, end),
             RenderLayout::Full { loop_passes: 1 },
         ),
-        RenderLayout::Full { .. } => (composition.clone(), *layout),
+        RenderLayout::Full { .. } | RenderLayout::Loop => (composition.clone(), *layout),
     };
-    let content = sample_at(
-        content_seconds(timebase, &played, &played_layout),
-        sample_rate,
-    );
+    let content_end = content_seconds(timebase, &played, &played_layout);
+    check_length(content_end)?;
+    let content = sample_at(content_end, sample_rate);
     let mut scheduled = Vec::new();
     let events = channel_events(&played, &assignments);
     let RenderLayout::Full { loop_passes } = played_layout else {
@@ -259,7 +407,9 @@ pub fn render_with_sources(
     });
 
     // An excerpt's mixer has no clips; they are placed from the whole composition.
-    if !played.mix.is_empty() || !composition.mix.clips.is_empty() || capture.is_some() {
+    // Percussion voices sharing one synthesizer would share controllers.
+    if !played.mix.is_empty() || !composition.mix.clips.is_empty() || capture.is_some() || drums > 1
+    {
         let stems = assignments
             .iter()
             .map(|assignment| VoiceEvents {
@@ -344,6 +494,15 @@ struct VoiceEvents {
     events: Vec<(u64, Rational, u8, ChannelMessage)>,
 }
 
+/// A voice before the mixer, its chip report and its cut notes.
+type DryVoice = ([Vec<f32>; 2], Option<serde_json::Value>, u64);
+
+/// Voices rendered at once. Each holds its whole signal until it is mixed, so
+/// the count is limited for memory too.
+fn voice_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 8))
+}
+
 /// Samples rendered per voice before mixing: the content and the longest tail.
 fn mixed_length(content: u64, sample_rate: u32) -> usize {
     let block = u64::from((sample_rate / 100).max(1));
@@ -372,15 +531,20 @@ fn render_mixed(
     let font = load_font(sound_font)?;
     let length = mixer.length();
     let mut reports = Vec::new();
+    let mut cut_notes = 0;
     // Sidechain key voices render before the voices they key.
     let names: Vec<&str> = stems.iter().map(|s| s.voice.as_str()).collect();
     let order = mixer.voice_order(&names);
     let mut stems: Vec<Option<VoiceEvents>> = stems.into_iter().map(Some).collect();
-    for stem in order.into_iter().filter_map(|i| stems[i].take()) {
-        if !mixer.audible(&stem.voice) {
-            continue;
-        }
-        let mut dry = if let Some(instrument) = instruments.get(&stem.voice) {
+    let heard: Vec<VoiceEvents> = order
+        .into_iter()
+        .filter_map(|i| stems[i].take())
+        .filter(|stem| mixer.audible(&stem.voice))
+        .collect();
+    // Voices are independent until the mixer, which takes them in order, so
+    // the output does not depend on the number of threads.
+    let dry_signal = |stem: &VoiceEvents| -> Result<DryVoice, RenderError> {
+        if let Some(instrument) = instruments.get(&stem.voice) {
             let events: Vec<(Rational, ChannelMessage)> = stem
                 .events
                 .iter()
@@ -395,34 +559,53 @@ fn render_mixed(
                 sample_rate,
             )
             .map_err(RenderError::Instrument)?;
-            reports.push(chip.report);
-            chip.signal
-        } else {
-            let mut synth = synthesizer_for(&font, sample_rate, stem.effects.unwrap_or(effects))?;
-            let (mut left, mut right) = (Vec::with_capacity(length), Vec::with_capacity(length));
-            for (sample, _, channel, message) in stem.events {
-                render_until(&mut synth, &mut left, &mut right, sample);
-                send(&mut synth, channel, message);
-            }
-            render_until(&mut synth, &mut left, &mut right, content);
-            if notes_off_at.is_some() {
-                release_every_note(&mut synth);
-            }
-            render_until(&mut synth, &mut left, &mut right, length as u64);
-            left.truncate(length);
-            right.truncate(length);
-            [left, right]
-        };
-        // Clips sum into the voice's dry signal, before its effect chain.
-        if let Some(clip) = clips.remove(&stem.voice) {
-            for (side, clip_side) in dry.iter_mut().zip(clip) {
-                side.resize(length, 0.0);
-                for (out, value) in side.iter_mut().zip(clip_side) {
-                    *out = (f64::from(*out) + f64::from(value)) as f32;
+            return Ok((chip.signal, Some(chip.report), 0));
+        }
+        let mut synth = synthesizer_for(&font, sample_rate, stem.effects.unwrap_or(effects))?;
+        let (mut left, mut right) = (Vec::with_capacity(length), Vec::with_capacity(length));
+        for &(sample, _, channel, message) in &stem.events {
+            render_until(&mut synth, &mut left, &mut right, sample);
+            send(&mut synth, channel, message);
+        }
+        render_until(&mut synth, &mut left, &mut right, content);
+        if notes_off_at.is_some() {
+            release_every_note(&mut synth);
+        }
+        render_until(&mut synth, &mut left, &mut right, length as u64);
+        left.truncate(length);
+        right.truncate(length);
+        Ok(([left, right], None, synth.cut_notes()))
+    };
+    for group in heard.chunks(voice_threads()) {
+        let rendered: Vec<Result<DryVoice, RenderError>> = std::thread::scope(|scope| {
+            let running: Vec<_> = group
+                .iter()
+                .map(|stem| scope.spawn(|| dry_signal(stem)))
+                .collect();
+            running
+                .into_iter()
+                .map(|thread| {
+                    thread
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        });
+        for (stem, rendered) in group.iter().zip(rendered) {
+            let (mut dry, report, cut) = rendered?;
+            reports.extend(report);
+            cut_notes += cut;
+            // Clips sum into the voice's dry signal, before its effect chain.
+            if let Some(clip) = clips.remove(&stem.voice) {
+                for (side, clip_side) in dry.iter_mut().zip(clip) {
+                    side.resize(length, 0.0);
+                    for (out, value) in side.iter_mut().zip(clip_side) {
+                        *out = (f64::from(*out) + f64::from(value)) as f32;
+                    }
                 }
             }
+            mixer.add_voice(&stem.voice, dry);
         }
-        mixer.add_voice(&stem.voice, dry);
     }
     let hold = mixer.silence_hold();
     let output = mixer.finish();
@@ -472,6 +655,7 @@ fn render_mixed(
             right,
             content_samples: content,
             tail_truncated,
+            cut_notes,
             stems,
             pre_master_mix,
         },
@@ -542,6 +726,7 @@ fn finish_audio(
         right,
         content_samples: content,
         tail_truncated,
+        cut_notes: synthesizer.cut_notes(),
         stems: Vec::new(),
         pre_master_mix: None,
     })
@@ -659,7 +844,11 @@ pub fn excerpt(composition: &Composition, start: u64, end: u64) -> Composition {
 
 /// 16-bit stereo PCM WAV bytes.
 pub fn wav_bytes(audio: &RenderedAudio) -> Vec<u8> {
-    let frames = audio.left.len() as u32;
+    pcm16_bytes(audio.sample_rate, &audio.left, &audio.right)
+}
+
+fn pcm16_bytes(sample_rate: u32, left: &[f32], right: &[f32]) -> Vec<u8> {
+    let frames = left.len() as u32;
     let data_length = frames * 4;
     let mut out = Vec::with_capacity(44 + data_length as usize);
     out.extend(b"RIFF");
@@ -668,13 +857,13 @@ pub fn wav_bytes(audio: &RenderedAudio) -> Vec<u8> {
     out.extend(16u32.to_le_bytes());
     out.extend(1u16.to_le_bytes());
     out.extend(2u16.to_le_bytes());
-    out.extend(audio.sample_rate.to_le_bytes());
-    out.extend((audio.sample_rate * 4).to_le_bytes());
+    out.extend(sample_rate.to_le_bytes());
+    out.extend((sample_rate * 4).to_le_bytes());
     out.extend(4u16.to_le_bytes());
     out.extend(16u16.to_le_bytes());
     out.extend(b"data");
     out.extend(data_length.to_le_bytes());
-    for (l, r) in audio.left.iter().zip(&audio.right) {
+    for (l, r) in left.iter().zip(right) {
         for sample in [l, r] {
             out.extend(((sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16).to_le_bytes());
         }
@@ -690,15 +879,7 @@ pub fn wav_bytes_in(sample_rate: u32, left: &[f32], right: &[f32], format: WavFo
     let frames = left.len().min(right.len());
     let (tag, bytes_per_sample): (u16, u32) = match format {
         WavFormat::Pcm16 => {
-            return wav_bytes(&RenderedAudio {
-                sample_rate,
-                left: left.to_vec(),
-                right: right.to_vec(),
-                content_samples: 0,
-                tail_truncated: false,
-                stems: Vec::new(),
-                pre_master_mix: None,
-            });
+            return pcm16_bytes(sample_rate, left, right);
         }
         WavFormat::Pcm24 => (1, 3),
         WavFormat::Float32 => (3, 4),
@@ -836,11 +1017,27 @@ pub fn render_midi_with_sources(
     let imported =
         crate::midi::read_smf_preserving(bytes).map_err(|d| RenderError::Midi(format!("{d:?}")))?;
     let composition = &imported.composition;
+    if *layout == RenderLayout::Loop {
+        return render_loop(imported.timebase, composition, |layout| {
+            render_midi_with_sources(
+                bytes,
+                layout,
+                voices,
+                sound_font,
+                sample_rate,
+                mix,
+                instruments,
+                clips,
+                capture,
+            )
+        });
+    }
     let invalid_layout = match *layout {
         RenderLayout::Full { loop_passes } => {
             loop_passes == 0 || (loop_passes > 1 && composition.playback.loop_start.is_none())
         }
         RenderLayout::Excerpt { start, end } => start >= end || end > composition.playback.end,
+        RenderLayout::Loop => composition.playback.loop_start.is_none(),
     };
     if invalid_layout {
         return Err(RenderError::Midi("invalid source render layout".into()));
@@ -914,6 +1111,7 @@ pub fn render_midi_with_sources(
     let (start, end, passes) = match *layout {
         RenderLayout::Excerpt { start, end } => (start, end, 1),
         RenderLayout::Full { loop_passes } => (0, composition.playback.end, loop_passes),
+        RenderLayout::Loop => unreachable!("rendered above as two passes"),
     };
     let seconds = |tick| seconds_at(imported.timebase, composition, Rational::from_integer(tick));
     let loop_length =
@@ -922,6 +1120,7 @@ pub fn render_midi_with_sources(
     // the content end of every layout: retained never-released notes stop
     // there instead of ringing through the tail.
     let content_end = seconds(end.into()) + loop_length * i128::from(passes - 1);
+    check_length(content_end)?;
     let content = sample_at(content_end, sample_rate);
     let mut scheduled = Vec::new();
     for pass in 0..passes {

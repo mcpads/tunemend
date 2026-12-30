@@ -23,6 +23,94 @@ pub struct VgmError {
     pub message: String,
 }
 
+/// The VGM inside a gzip-compressed VGZ file; other bytes come back as they
+/// are. Offsets in readings count from the start of the decompressed data.
+pub fn decompressed(bytes: Vec<u8>) -> Result<Vec<u8>, VgmError> {
+    if !bytes.starts_with(&[0x1f, 0x8b]) {
+        return Ok(bytes);
+    }
+    // RFC 1952: ten fixed bytes, optional fields by flag, deflate data, then
+    // the CRC-32 and length of the original.
+    let short = || VgmError {
+        offset: bytes.len(),
+        message: "the gzip data ends early".into(),
+    };
+    let (method, flags) = (
+        *bytes.get(2).ok_or_else(short)?,
+        *bytes.get(3).ok_or_else(short)?,
+    );
+    if method != 8 || flags & 0xe0 != 0 {
+        return fail(2, "not a gzip file this build can read");
+    }
+    let mut at = 10;
+    if flags & 4 != 0 {
+        let length = bytes.get(at..at + 2).ok_or_else(short)?;
+        at += 2 + usize::from(u16::from_le_bytes([length[0], length[1]]));
+    }
+    for text in [8, 16] {
+        if flags & text != 0 {
+            let rest = bytes.get(at..).ok_or_else(short)?;
+            at += rest.iter().position(|b| *b == 0).ok_or_else(short)? + 1;
+        }
+    }
+    if flags & 2 != 0 {
+        at += 2;
+    }
+    let (data, used) = inflate(bytes.get(at..).ok_or_else(short)?).map_err(|reason| VgmError {
+        offset: at,
+        message: format!("the gzip data cannot be decompressed: {reason}"),
+    })?;
+    let end = at + used;
+    // Archives may pad the file with zeros; anything else is not this VGM.
+    let after = bytes.get(end + 8..).ok_or_else(short)?;
+    if let Some(extra) = after.iter().position(|b| *b != 0) {
+        return fail(end + 8 + extra, "more data follows the gzip member");
+    }
+    let trailer = |i: usize| le(&bytes[end + i..end + i + 4]);
+    if trailer(0) != crc32(&data) || trailer(4) as usize != data.len() {
+        return fail(end, "the gzip checksum or length does not match its data");
+    }
+    Ok(data)
+}
+
+/// Decompresses deflate data; also returns how many bytes it took.
+fn inflate(input: &[u8]) -> Result<(Vec<u8>, usize), String> {
+    use miniz_oxide::inflate::TINFLStatus;
+    use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
+    let mut state = Box::<DecompressorOxide>::default();
+    let mut out = vec![0; (input.len() * 4).clamp(1 << 12, MAX_VGM_BYTES)];
+    let (mut read, mut written) = (0, 0);
+    loop {
+        let flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+        let (status, taken, made) =
+            decompress(&mut state, &input[read..], &mut out, written, flags);
+        read += taken;
+        written += made;
+        match status {
+            TINFLStatus::Done => {
+                out.truncate(written);
+                return Ok((out, read));
+            }
+            TINFLStatus::HasMoreOutput if out.len() < MAX_VGM_BYTES => {
+                out.resize((out.len() * 2).min(MAX_VGM_BYTES), 0);
+            }
+            TINFLStatus::HasMoreOutput => {
+                return Err(format!("it holds more than {MAX_VGM_BYTES} bytes"));
+            }
+            other => return Err(format!("{other:?}")),
+        }
+    }
+}
+
+/// CRC-32 as gzip uses it (reflected polynomial 0xEDB88320).
+fn crc32(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!0, |crc, byte| {
+        (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+            (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg())
+        })
+    })
+}
+
 fn fail<T>(offset: usize, message: impl Into<String>) -> Result<T, VgmError> {
     Err(VgmError {
         offset,
@@ -425,10 +513,7 @@ pub struct Vgm<'a> {
 impl<'a> Vgm<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, VgmError> {
         if bytes.starts_with(&[0x1f, 0x8b]) {
-            return fail(
-                0,
-                "gzip-compressed VGZ data; decompress it to a .vgm file and load that (the retained original is unaffected)",
-            );
+            return fail(0, "gzip-compressed VGZ data");
         }
         if bytes.len() < 0x40 {
             return fail(
@@ -1363,6 +1448,38 @@ pub(crate) mod tests {
         let mut bad_data = synthetic(0x150, 0x40, &[0x66], false);
         bad_data[0x34] = 0xf0;
         assert_eq!(Vgm::parse(&bad_data).unwrap_err().offset, 0x34);
+    }
+
+    #[test]
+    fn vgz_files_decompress_and_damaged_ones_refuse() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        // Written by Python's gzip module, with a file name in the header.
+        let vgz = vec![
+            0x1f, 0x8b, 0x08, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x74, 0x75, 0x6e, 0x65,
+            0x2e, 0x76, 0x67, 0x6d, 0x00, 0x0b, 0x4b, 0xcf, 0x55, 0x60, 0x60, 0x64, 0x62, 0x66,
+            0x61, 0x65, 0x63, 0xe7, 0xe0, 0xe4, 0xe2, 0xe6, 0xe1, 0xe5, 0xe3, 0x17, 0x10, 0x14,
+            0x12, 0x16, 0x11, 0x15, 0x13, 0x97, 0x90, 0x94, 0x92, 0x96, 0x91, 0x95, 0x93, 0x57,
+            0x50, 0x54, 0x52, 0x56, 0x51, 0x55, 0x53, 0xd7, 0xd0, 0xd4, 0xd2, 0xd6, 0xd1, 0xd5,
+            0xd3, 0x37, 0x30, 0x34, 0x32, 0x36, 0x31, 0x35, 0x33, 0xb7, 0xb0, 0xb4, 0xb2, 0x0e,
+            0x98, 0x4f, 0x5d, 0x08, 0x00, 0xc8, 0xc9, 0x83, 0x28, 0x90, 0x00, 0x00, 0x00,
+        ];
+        let mut plain = b"Vgm ".to_vec();
+        plain.extend(0..60u8);
+        plain.extend([0x50, 0x9f].repeat(40));
+        assert_eq!(decompressed(vgz.clone()).unwrap(), plain);
+        assert_eq!(decompressed(plain.clone()).unwrap(), plain);
+        for cut in 2..vgz.len() {
+            assert!(decompressed(vgz[..cut].to_vec()).is_err(), "cut at {cut}");
+        }
+        let mut damaged = vgz.clone();
+        let crc = damaged.len() - 8;
+        damaged[crc] ^= 1;
+        assert!(
+            decompressed(damaged)
+                .unwrap_err()
+                .message
+                .contains("checksum")
+        );
     }
 
     #[test]

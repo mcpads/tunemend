@@ -172,8 +172,8 @@ fn capacity_aliases_reserved_slots_and_runtime_mismatch_are_actionable() {
     assert!(tunemend::instruments::module_blocks(&[0, 0x45, 9, 0, 1]).is_err());
 }
 
-fn workspace() -> PathBuf {
-    let path = std::env::temp_dir().join(format!("tunemend-bank-service-{}", std::process::id()));
+fn workspace(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("tunemend-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir(&path).unwrap();
     path
@@ -190,7 +190,7 @@ fn load(service: &mut Service, root: &Path, name: &str, donor: bool) -> Value {
 }
 #[test]
 fn copied_bank_resumes_and_supplies_the_actual_score_export_assets() {
-    let root = workspace();
+    let root = workspace("bank-service");
     let mut service = Service::new(&root);
     let donor = load(&mut service, &root, "donor", true);
     let target = load(&mut service, &root, "target", false);
@@ -243,5 +243,34 @@ fn copied_bank_resumes_and_supplies_the_actual_score_export_assets() {
         serde_json::from_slice(&std::fs::read(root.join("out/transferred/report.json")).unwrap())
             .unwrap();
     assert_eq!(report["instrument_bank"]["bank"], bank);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_exported_bank_holds_the_loaded_modules_and_never_overwrites() {
+    let root = workspace("bank-export");
+    let mut service = Service::new(&root);
+    let bank = load(&mut service, &root, "donor", true);
+    let request = json!({"job_id": "export", "bank": bank, "destination": "out/bank"});
+    let exported = service.call("export_instrument_bank", request.clone());
+    assert_eq!(exported.status, Status::Ok, "{exported:?}");
+    for (name, bytes) in assets(true) {
+        assert_eq!(
+            std::fs::read(root.join("out/bank").join(name)).unwrap(),
+            bytes
+        );
+    }
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(root.join("out/bank/bank.json")).unwrap()).unwrap();
+    assert_eq!(record["bank"], bank);
+    assert!(service.call("export_instrument_bank", request).replayed);
+    for (job, destination) in [("again", "out/bank"), ("outside", "../bank")] {
+        let refused = service.call(
+            "export_instrument_bank",
+            json!({"job_id": job, "bank": bank, "destination": destination}),
+        );
+        assert_eq!(refused.status, Status::Blocked, "{refused:?}");
+        assert_eq!(refused.diagnostics[0].location, "/destination");
+    }
     let _ = std::fs::remove_dir_all(root);
 }

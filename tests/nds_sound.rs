@@ -948,3 +948,57 @@ fn pcm_streams_decode_per_block_and_loop_from_their_sample() {
         assert_eq!(loc, "/view");
     }
 }
+
+#[test]
+fn a_stream_without_samples_refuses_at_its_header_field() {
+    let root = workspace("empty-strm");
+    let mut s = Service::new(&root);
+    let (mut bytes, _) = strm(1, 1, 32, 32, None);
+    // One block that holds only its ADPCM header.
+    for (at, value) in [(0x14, 0u32), (0x20, 4), (0x24, 0), (0x28, 4), (0x2C, 0)] {
+        bytes[0x10 + at..0x14 + at].copy_from_slice(&value.to_le_bytes());
+    }
+    let id = load(&mut s, &root, "empty.strm", &bytes);
+    for view in ["summary", "blocks"] {
+        let (location, message) = blocked(
+            &mut s,
+            "inspect_nds_sound",
+            json!({"source": id, "view": view}),
+        );
+        assert_eq!(location, "/source/bytes/36");
+        assert!(message.contains("no samples"), "{message}");
+    }
+}
+
+#[test]
+fn info_entries_that_share_bytes_are_not_copied() {
+    // 4000 group entries point at one group of 512 pairs.
+    let mut bytes = sdat(&[four_waves().0]);
+    let info_at = u32::from_le_bytes(bytes[0x18..0x1C].try_into().unwrap()) as usize;
+    let mut info = b"INFO".to_vec();
+    info.extend([0u8; 0x3C]);
+    info[8 + 4 * 5..12 + 4 * 5].copy_from_slice(&0x40u32.to_le_bytes());
+    let entries = 4000u32;
+    info.extend(entries.to_le_bytes());
+    for _ in 0..entries {
+        info.extend((0x44 + 4 * entries).to_le_bytes());
+    }
+    info.extend(512u32.to_le_bytes());
+    info.extend([1; 8 * 512]);
+    // A new INFO block at the end of the file; the old one stays unused.
+    let at = bytes.len();
+    assert!(info_at < at);
+    let size = info.len() as u32;
+    info[4..8].copy_from_slice(&size.to_le_bytes());
+    bytes[0x18..0x1C].copy_from_slice(&(at as u32).to_le_bytes());
+    bytes[0x1C..0x20].copy_from_slice(&size.to_le_bytes());
+    bytes.extend(info);
+    let file = tunemend::nds_sound::Sdat::parse(&finish(bytes)).unwrap();
+    let groups = &file.info.as_ref().unwrap()[5].entries;
+    assert_eq!(groups.len(), 4000);
+    let first = file.entry_bytes(groups[0].as_ref().unwrap());
+    assert_eq!(first.len(), 4 + 8 * 512);
+    for entry in groups.iter().flatten() {
+        assert!(std::ptr::eq(file.entry_bytes(entry), first));
+    }
+}

@@ -1115,6 +1115,7 @@ fn build_composition(
             .map(|v| Voice {
                 id: voice_id(*v),
                 role: None,
+                percussion: false,
             })
             .collect(),
         notes,

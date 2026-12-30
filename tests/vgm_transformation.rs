@@ -733,3 +733,55 @@ fn a_named_result_file_names_the_written_vgm_and_the_new_source() {
     drop(service);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn muting_the_nes_dmc_also_holds_direct_level_writes() {
+    let root = workspace("nes-dmc");
+    let mut service = Service::new(&root);
+    // PCM played through $4011 with the DMC never enabled, on both chips.
+    let mut body = vec![0xb4, 0x15, 0x0f];
+    for i in 0..200u8 {
+        body.extend([0xb4, 0x11, (i % 2) * 100, 0xb4, 0x91, 0x7f, 0x7f]);
+    }
+    body.push(0x66);
+    let clocks = Clocks {
+        nes: 0x4000_0000 | NES,
+        ..DEFAULT
+    };
+    let nes = load(&mut service, &root, "pcm.vgm", &vgm(clocks, &body, None));
+    let result = ok(
+        &mut service,
+        "transform_vgm",
+        json!({"job_id":"mute","source":nes,"copy":{"family":"nes_apu","mute_channels":[4]},"destination":"out/mute"}),
+    )
+    .result;
+    let file = std::fs::read(root.join("out/mute/transformed.vgm")).unwrap();
+    let levels: Vec<&[u8]> = file[0x100..]
+        .windows(3)
+        .filter(|w| w[0] == 0xb4 && w[1] & 0x7f == 0x11)
+        .collect();
+    assert_eq!(levels.len(), 400);
+    assert!(levels.iter().all(|w| w[2] == 0), "every level is held at 0");
+    assert_eq!(
+        result["readback"]["register_checkpoints_mismatched"],
+        json!([])
+    );
+    let context = result["context_changes"].to_string();
+    assert!(
+        context.contains("300 $4011 level write(s) now write 0"),
+        "{context}"
+    );
+    ok(
+        &mut service,
+        "render_psg",
+        json!({"job_id":"listen","vgm":result["source"],"output_sample_rate":44100,"destination":"out/listen"}),
+    );
+    let wav = std::fs::read(root.join("out/listen/render-44100.wav")).unwrap();
+    // Away from the edges, where the resampler's window meets silence.
+    let samples = tunemend::wav::parse(&wav).unwrap().data;
+    let inner = &samples[400..samples.len() - 400];
+    assert!(
+        inner.chunks(2).all(|s| s == &inner[..2]),
+        "the muted channel makes no sound"
+    );
+}

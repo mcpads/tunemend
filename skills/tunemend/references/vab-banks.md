@@ -119,6 +119,13 @@ ADSR, for `key_on_samples` then `release_samples` at 44100 Hz. Pass
 and the game's sound driver, vibrato and reverb are not reproduced; say that a
 render is a reference audition, not what the console plays.
 
+When it refuses because the region repeats without a loop start or uses a
+reserved shift, the bank does not hold the answer. Pass `loop_offset` (bytes
+from the region's first byte, a multiple of 16) or `reserved_shift_as_9: true`
+only with a reason, and state it as an assumption. `render_psx_sequence` skips
+such tones (see `skipped_notes`); give the same choices per VAG in
+`vag_readings`, for example `[{"vag": 3, "loop_offset": 64}]`.
+
 ## Sequences
 
 A SEQ holds one MIDI-like sequence (`pQES`, version 1); a SEP holds several.

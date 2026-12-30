@@ -11,6 +11,21 @@ pub const MAX_BATCH_RENDERS: usize = 64;
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct DiscardRenderAudioInput {
+    pub job_id: String,
+    pub project: String,
+    /// Renders whose audio to delete. Default: every render that was never
+    /// presented, has no feedback marks and is not of the head revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renders: Option<Vec<String>>,
+    /// Also delete listed audio this version cannot make again, for good.
+    /// Without it such audio is kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_permanent_loss: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RenderBatchInput {
     pub job_id: String,
     pub project: String,
@@ -32,6 +47,10 @@ pub struct RenderBatchInput {
     /// Default 44100.
     #[serde(default)]
     pub sample_rate: Option<u32>,
+    /// Built-in sounds for voices without a chip instrument. Default
+    /// `game-instruments`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_source: Option<SoundSource>,
     /// Sample encoding of every WAV. Default `pcm16`.
     #[serde(default)]
     pub format: WavFormat,
@@ -89,6 +108,9 @@ pub enum RenderSpan {
     Section { id: String },
     /// Every section of the revision, in listed order.
     Sections,
+    /// The loop region alone as a file that repeats without a seam: decays
+    /// from its end ring over its start and no tail follows.
+    Loop,
 }
 
 /// How to split the mix into stems.
@@ -144,12 +166,13 @@ impl Service {
                 && input.stem_master == StemMaster::ThroughMaster
                 && input.sample_rate.is_none()
                 && input.format == WavFormat::Pcm16
-                && input.tail == TailPolicy::Keep;
+                && input.tail == TailPolicy::Keep
+                && input.sound_source == Default::default();
             if !defaults {
                 return done(ToolResponse::refused(
                     Code::InvalidRange,
                     "/regenerate_renders",
-                    "regenerate_renders restores existing records from their own settings; leave revision, spans, mixdown, stems, stem_master, sample_rate, format and tail out",
+                    "regenerate_renders restores existing records from their own settings; leave revision, spans, mixdown, stems, stem_master, sample_rate, format, tail and sound_source out",
                 ));
             }
             return self.regenerate_renders(&input.project, ids);
@@ -197,6 +220,7 @@ impl Service {
                     },
                     None,
                 )),
+                RenderSpan::Loop => layouts.push((i, RenderLayout::Loop, None)),
                 RenderSpan::Section { id } => {
                     let Some(section) = composition.sections.iter().find(|s| &s.id == id) else {
                         return done(ToolResponse::refused(
@@ -392,6 +416,7 @@ impl Service {
         let mut artifacts = Vec::new();
         let mut warnings = Vec::new();
         for (i, layout, region) in &layouts {
+            let sound_source = input.sound_source.unwrap_or_default();
             let (mut audio, reports, instruments) = match self.revision_audio(
                 &info,
                 &revision,
@@ -399,6 +424,7 @@ impl Service {
                 None,
                 sample_rate,
                 capture.as_ref(),
+                sound_source,
             ) {
                 Ok(rendered) => rendered,
                 Err(response) => return done(response),
@@ -439,7 +465,7 @@ impl Service {
                     revision: revision.id.clone(),
                     layout: *layout,
                     voices: None,
-                    sound_source: REFERENCE_SOUND_SOURCE.into(),
+                    sound_source: sound_source.name().into(),
                     played_by: all_played
                         .iter()
                         .filter(|p| voices_of_part.as_ref().is_none_or(|v| v.contains(&p.voice)))
@@ -483,7 +509,7 @@ impl Service {
                 "span": input.spans[*i], "region": region, "layout": layout,
                 "label": layout_label(layout), "renders": ids,
                 "timing": {"content_seconds": rational_seconds(content), "total_seconds": total_seconds,
-                    "tail_seconds": total_seconds - rational_seconds(content),
+                    "tail_seconds": (total_seconds - rational_seconds(content)).max(0.0),
                     "tail_truncated": audio.tail_truncated, "max_tail_seconds": MAX_TAIL_SECONDS},
             });
             if !reports.clips.is_empty() {
@@ -496,6 +522,10 @@ impl Service {
             if !audio.stems.is_empty() {
                 entry["sum_check"] = sum_check(&audio, pre_master, &uncovered, input.format);
             }
+            warnings.extend(cut_notes_warning(
+                audio.cut_notes,
+                &format!("/spans/{}", spans.len()),
+            ));
             spans.push(entry);
         }
 
@@ -527,10 +557,14 @@ impl Service {
             ids.join(", ")
         );
         if !warnings.is_empty() {
-            summary.push_str(&format!(
-                "; {} renders exceed full scale (see warnings)",
-                warnings.len()
-            ));
+            let over = warnings.iter().filter(|w| w["code"] != "notes_cut").count();
+            if over > 0 {
+                summary.push_str(&format!("; {over} renders exceed full scale"));
+            }
+            if over < warnings.len() {
+                summary.push_str("; held notes were cut short");
+            }
+            summary.push_str(" (see warnings)");
             result["warnings"] = json!(warnings);
         }
         let mut response = ToolResponse::ok(summary, result);
@@ -542,6 +576,174 @@ impl Service {
             }
             Ok(())
         })
+    }
+
+    /// Deletes WAVs of renders nobody was shown or marked. Each is rendered
+    /// again first and deleted only when that gives the same bytes, so
+    /// `regenerate_renders` can always restore it from its record.
+    pub(super) fn discard_render_audio(&mut self, input: DiscardRenderAudioInput) -> Handled {
+        let (info, _) = self.project(&input.project)?;
+        let store = self.store_ref()?;
+        let reader = store.reader();
+        let records: Vec<RenderRecord> = reader.documents(&input.project, "render")?;
+        let presented: std::collections::BTreeSet<String> = reader
+            .documents::<Presentation>(&input.project, "presentation")?
+            .into_iter()
+            .flat_map(|p| p.renders)
+            .map(|r| r.render)
+            .collect();
+        let marked: std::collections::BTreeSet<String> = ["feedback", DRAFTS]
+            .into_iter()
+            .map(|collection| reader.documents::<Feedback>(&input.project, collection))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .flat_map(|f| f.marks)
+            .map(|m| m.render)
+            .collect();
+        if input.allow_permanent_loss && input.renders.is_none() {
+            return done(ToolResponse::refused(
+                Code::InvalidRange,
+                "/allow_permanent_loss",
+                "allow_permanent_loss needs renders: name the audio to give up",
+            ));
+        }
+        let mut chosen: Vec<&RenderRecord> = Vec::new();
+        match &input.renders {
+            Some(ids) => {
+                for (i, id) in ids.iter().enumerate() {
+                    let at = format!("/renders/{i}");
+                    let Some(record) = records.iter().find(|r| &r.render.id == id) else {
+                        return done(ToolResponse::refused(
+                            Code::UnknownReference,
+                            &at,
+                            format!("render `{id}` does not exist in `{}`", input.project),
+                        ));
+                    };
+                    if presented.contains(id) {
+                        return done(ToolResponse::refused(
+                            Code::InvalidRange,
+                            &at,
+                            format!("render `{id}` was presented; its review needs the audio"),
+                        ));
+                    }
+                    if marked.contains(id) {
+                        return done(ToolResponse::refused(
+                            Code::InvalidRange,
+                            &at,
+                            format!("render `{id}` has feedback marks, which need the audio"),
+                        ));
+                    }
+                    if !chosen.iter().any(|c| c.render.id == *id) {
+                        chosen.push(record);
+                    }
+                }
+            }
+            None => chosen.extend(records.iter().filter(|r| {
+                !presented.contains(&r.render.id)
+                    && !marked.contains(&r.render.id)
+                    && r.render.revision != info.head_revision
+            })),
+        }
+        chosen.retain(|r| r.audio_present(store));
+        // Another render, or a source loaded from this WAV, may share its object.
+        let mut shared = std::collections::BTreeSet::new();
+        store.each_document(|project, collection, id, text| {
+            let own = project == input.project
+                && collection == "render"
+                && chosen.iter().any(|r| r.render.id == id);
+            if !own {
+                shared.extend(
+                    chosen
+                        .iter()
+                        .map(|r| &r.object)
+                        .filter(|object| id == object.as_str() || text.contains(object.as_str()))
+                        .cloned(),
+                );
+            }
+        })?;
+        let (kept, chosen): (Vec<RenderRecord>, Vec<RenderRecord>) = chosen
+            .into_iter()
+            .cloned()
+            .partition(|r| shared.contains(&r.object));
+        let kept: Vec<String> = kept.into_iter().map(|r| r.render.id).collect();
+        let restorable = if input.allow_permanent_loss {
+            chosen.iter().map(|r| r.render.id.clone()).collect()
+        } else {
+            self.restorable_renders(&info, &chosen)?
+        };
+        let (gone, lasting): (Vec<_>, Vec<_>) = chosen
+            .into_iter()
+            .partition(|r| restorable.contains(&r.render.id));
+        let store = self.store_ref()?;
+        let (mut discarded, mut freed) = (Vec::new(), 0);
+        for record in &gone {
+            freed += store.remove_object(&record.object)?;
+            discarded.push(&record.render.id);
+        }
+        let lasting: Vec<&String> = lasting.iter().map(|r| &r.render.id).collect();
+        done(ToolResponse::ok(
+            format!(
+                "deleted the audio of {} renders ({:.1} MB)",
+                discarded.len(),
+                freed as f64 / 1e6
+            ),
+            json!({"discarded": discarded, "kept_shared": kept, "kept_not_restorable": lasting, "freed_bytes": freed,
+            "note": if input.allow_permanent_loss {
+                "the render records stay; audio this version cannot make again is gone for good"
+            } else {
+                "the render records stay, and each deleted WAV was first rendered again to the same bytes, so render_batch regenerate_renders restores it with this version. kept_not_restorable audio would be lost for good: keep it, or list it in renders with allow_permanent_loss after asking the person"
+            }}),
+        ))
+    }
+
+    /// The renders whose audio this version makes again byte for byte.
+    /// Stems of one batch render together.
+    fn restorable_renders(
+        &mut self,
+        info: &ProjectInfo,
+        records: &[RenderRecord],
+    ) -> Result<std::collections::BTreeSet<String>, ToolResponse> {
+        let mut groups: Vec<Vec<&RenderRecord>> = Vec::new();
+        for record in records {
+            let same = |other: &RenderRecord| {
+                let (a, b) = (&record.render, &other.render);
+                a.part.is_some()
+                    && b.part.is_some()
+                    && a.revision == b.revision
+                    && a.layout == b.layout
+                    && a.voices == b.voices
+                    && a.sample_rate == b.sample_rate
+                    && a.sound_source == b.sound_source
+                    && a.pre_master == b.pre_master
+            };
+            match groups.iter_mut().find(|g| same(g[0])) {
+                Some(group) => group.push(record),
+                None => groups.push(vec![record]),
+            }
+        }
+        let mut restorable = std::collections::BTreeSet::new();
+        for group in groups {
+            let first = &group[0].render;
+            let Some(revision) = self
+                .store_ref()?
+                .reader()
+                .revision(&info.name, &first.revision)?
+            else {
+                continue;
+            };
+            let renders: Vec<&Render> = group.iter().map(|r| &r.render).collect();
+            // A layout this version refuses cannot be made again either.
+            let Ok(audio) = self.records_audio(info, &revision, &renders) else {
+                continue;
+            };
+            for (record, (bytes, _)) in group.iter().zip(audio) {
+                if sha256_hex(&bytes) == record.object {
+                    restorable.insert(record.render.id.clone());
+                }
+            }
+        }
+        Ok(restorable)
     }
 
     /// Restores the absent audio of existing render records, checked
@@ -575,7 +777,7 @@ impl Service {
         }
         let (mut restored, mut present, mut artifacts) = (Vec::new(), Vec::new(), Vec::new());
         for (i, record, revision) in wanted {
-            if record.audio_present(self.store_ref()?) {
+            if record.audio(self.store_ref()?).is_ok() {
                 present.push(record.render.id.clone());
                 continue;
             }
@@ -621,38 +823,76 @@ impl Service {
         revision: &Revision,
         render: &Render,
     ) -> Result<(Vec<u8>, u64), ToolResponse> {
-        let capture = render.part.as_ref().map(|part| StemCapture {
-            parts: vec![part.clone()],
+        let mut audio = self.records_audio(info, revision, &[render])?;
+        Ok(audio.remove(0))
+    }
+
+    /// [`Self::record_audio`] of renders that differ only in their part,
+    /// format and tail.
+    fn records_audio(
+        &mut self,
+        info: &ProjectInfo,
+        revision: &Revision,
+        renders: &[&Render],
+    ) -> Result<Vec<(Vec<u8>, u64)>, ToolResponse> {
+        let render = renders[0];
+        let capture = render.part.as_ref().map(|_| StemCapture {
+            parts: renders.iter().filter_map(|r| r.part.clone()).collect(),
             pre_master: render.pre_master,
         });
-        let (mut audio, _, _) = self.revision_audio(
+        let (audio, _, _) = self.revision_audio(
             info,
             revision,
             &render.layout,
             render.voices.as_deref(),
             render.sample_rate,
             capture.as_ref(),
+            recorded_sound_source(&render.sound_source)?,
         )?;
-        if render.tail_cut {
-            cut_tail(
-                &mut audio,
-                content_length(
-                    info.timebase,
-                    &revision.composition,
-                    &render.layout,
-                    render.sample_rate,
-                ),
-            );
-        }
-        let (left, right) = match audio.stems.first() {
-            Some(stem) => (&stem.left, &stem.right),
-            None => (&audio.left, &audio.right),
-        };
-        Ok((
-            wav_bytes_in(render.sample_rate, left, right, render.format),
-            left.len() as u64,
-        ))
+        let content = content_length(
+            info.timebase,
+            &revision.composition,
+            &render.layout,
+            render.sample_rate,
+        );
+        Ok(renders
+            .iter()
+            .map(|render| {
+                let stem = render
+                    .part
+                    .as_ref()
+                    .and_then(|part| audio.stems.iter().find(|s| s.part == *part));
+                let (left, right) = match stem {
+                    Some(stem) => (&stem.left, &stem.right),
+                    None => (&audio.left, &audio.right),
+                };
+                let kept = if render.tail_cut {
+                    left.len().min(content)
+                } else {
+                    left.len()
+                };
+                (
+                    wav_bytes_in(
+                        render.sample_rate,
+                        &left[..kept],
+                        &right[..kept],
+                        render.format,
+                    ),
+                    kept as u64,
+                )
+            })
+            .collect())
     }
+}
+
+/// The sound source a render record names. A record from a later version may
+/// name one this build does not have.
+pub(super) fn recorded_sound_source(name: &str) -> Result<SoundSource, ToolResponse> {
+    SoundSource::named(name).ok_or_else(|| {
+        ToolResponse::error(format!(
+            "this version has no sound source `{name}`, so the render cannot be made again here"
+        ))
+    })
 }
 
 /// Samples of content in `layout` at `rate`, rounded up: where a
@@ -728,6 +968,14 @@ pub(super) fn level_warning(levels: &Value, format: WavFormat, location: &str) -
     } else {
         json!({"code": "integer_clipping", "location": format!("{location}/clamped_samples"),
             "message": format!("{over} samples exceed full scale (peak {peak:.4}) and were clamped to the full-scale code by the integer encoding. {advice}, or render float32, which keeps the levels")})
+    })
+}
+
+/// A warning that the built-in synthesizer ran out of voices.
+pub(super) fn cut_notes_warning(cut: u64, location: &str) -> Option<Value> {
+    (cut > 0).then(|| {
+        json!({"code": "notes_cut", "location": location,
+            "message": format!("{cut} held notes were cut short because more than {} sounded at once on one synthesizer; shorten or thin the part, or split it into voices", crate::synth::MAX_VOICES)})
     })
 }
 

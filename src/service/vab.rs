@@ -195,6 +195,14 @@ pub struct RenderVabToneInput {
     /// Output samples after key-off; default 22050.
     #[serde(default = "half_second", skip_serializing_if = "is_half_second")]
     pub release_samples: u32,
+    /// Repeat address when the tone's VAG repeats without a loop-start flag: a
+    /// block boundary (multiple of 16) in bytes from the region's first byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_offset: Option<usize>,
+    /// Decode the reserved shift values 13..15 as 9, as documented for CD-XA
+    /// headers. Without it they refuse.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reserved_shift_as_9: bool,
     /// Optional new folder for audition.wav and audition.json.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
@@ -290,11 +298,7 @@ impl Service {
         let store = self.store_ref()?;
         let mut parts = Vec::new();
         for hash in [&record.header, &record.body] {
-            let bytes = std::fs::read(store.object_path(hash))
-                .map_err(|e| ToolResponse::error(e.to_string()))?;
-            if sha256_hex(&bytes) != *hash {
-                return Err(ToolResponse::error("VAB object identity mismatch"));
-            }
+            let bytes = store.read_object(hash)?;
             parts.push(bytes);
         }
         let body = parts.pop().expect("two parts");
@@ -682,11 +686,7 @@ impl Service {
             .get("sample.bin")
             .ok_or_else(|| ToolResponse::error("plan has no sample.bin"))?;
         let store = self.store_ref()?;
-        let bytes = std::fs::read(store.object_path(hash))
-            .map_err(|e| ToolResponse::error(e.to_string()))?;
-        if sha256_hex(&bytes) != *hash {
-            return Err(ToolResponse::error("sample object identity mismatch"));
-        }
+        let bytes = store.read_object(hash)?;
         let stream = if target == psx_adpcm::VAG {
             let vag = psx_adpcm::Vag::parse(&bytes).map_err(|e| refused("/plan", e))?;
             bytes[psx_adpcm::VAG_HEADER_BYTES..psx_adpcm::VAG_HEADER_BYTES + vag.data_size].to_vec()
@@ -732,8 +732,19 @@ impl Service {
         let region = vab
             .region_bytes(vag)
             .map_err(|e| refused("/tone", format!("the tone's VAG: {e}")))?;
-        crate::vab::stream_of(region, vab.regions[vag].start)
-            .map_err(|e| refused("/tone", format!("VAG {vag} does not decode: {e}")))?;
+        let reading = crate::vab::RegionReading {
+            vag,
+            loop_offset: input.loop_offset,
+            reserved_shift_as_9: input.reserved_shift_as_9,
+        };
+        let declared = reading.loop_offset.is_some() || reading.reserved_shift_as_9;
+        let (played, reading_report) = if declared {
+            crate::vab::read_region(region, &reading)
+        } else {
+            crate::vab::stream_of(region, vab.regions[vag].start)
+                .map(|_| (region.to_vec(), Value::Null))
+        }
+        .map_err(|e| refused("/tone", format!("VAG {vag} does not decode: {e}")))?;
         let (pitch, pitch_detail) = match (input.note, input.pitch_register) {
             (Some(note), None) => {
                 if note > 127 {
@@ -756,7 +767,7 @@ impl Service {
             _ => return Err(refused("/note", "give note or pitch_register, not both")),
         };
         let setup = crate::spu_voice::VoiceSetup {
-            region,
+            region: &played,
             pitch,
             adsr1,
             adsr2,
@@ -786,6 +797,9 @@ impl Service {
                 "wav": {"sha256": object, "channels": 1, "bits": 16, "sample_rate": crate::spu_voice::OUTPUT_RATE, "samples": pcm.len()},
                 "limits": "one SPU voice from public documentation at unity voice volume; tone, program and master volume and pan are reported, not applied; vibrato, portamento, pitch bend, reverb, the sound library's note arithmetic and SPU hardware output are not reproduced"}),
         );
+        if declared {
+            response.result["vag_reading"] = reading_report;
+        }
         response.artifacts.push(Artifact {
             kind: "wav".into(),
             path: path.display().to_string(),

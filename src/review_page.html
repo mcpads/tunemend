@@ -17,77 +17,131 @@
     --progress: rgba(127, 176, 224, 0.22); --ok: #6fcf7c; --bad: #f87171; }
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, -apple-system, "Apple SD Gothic Neo", sans-serif; }
 main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
-h1 { font-size: 1.35rem; margin: 0 0 4px; }
+h1 { font-size: 1.35rem; margin: 0 0 4px; overflow-wrap: anywhere; }
 .note { color: var(--muted); font-size: 0.9rem; margin: 0 0 16px; }
 .banner { border: 1px solid var(--line); background: var(--panel); padding: 8px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 0.9rem; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
 .versions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
-button { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 8px; padding: 8px 12px; cursor: pointer; }
+button { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 8px; padding: 8px 12px; cursor: pointer; overflow-wrap: anywhere; }
+button:focus-visible, #bar:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 button:hover { border-color: var(--accent); }
 button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
 button[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
 button:disabled { opacity: 0.5; cursor: default; }
 .transport { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-.time { font-variant-numeric: tabular-nums; color: var(--muted); }
-#bar { position: relative; height: 44px; margin: 26px 0 14px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; cursor: pointer; touch-action: none; user-select: none; }
+.time { font-variant-numeric: tabular-nums; color: var(--muted); margin-left: auto; }
+#play { min-width: 6em; }
+#bar { position: relative; height: 76px; margin: 26px 0 0; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; cursor: crosshair; touch-action: none; user-select: none; }
+#bar::before { content: ''; position: absolute; top: 50%; width: 100%; border-top: 1px solid var(--line); }
+#waveform { position: absolute; width: 100%; height: 86%; top: 7%; stroke: var(--accent); stroke-width: 1; opacity: .78; pointer-events: none; }
+#ruler { position: relative; height: 1.5em; font-size: .76rem; color: var(--muted); font-variant-numeric: tabular-nums; margin: 3px 0 12px; }
+#ruler span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+#ruler span:first-child { transform: none; }
+#ruler span:last-child { transform: translateX(-100%); }
+#rangeActions { background: var(--bg); border-radius: 8px; margin-top: 10px; padding: 10px; }
+#rangeTime { margin-bottom: 6px; font-variant-numeric: tabular-nums; }
+#audioIssue { color: var(--bad); }
 #progress { position: absolute; inset: 0 auto 0 0; background: var(--progress); border-radius: 8px 0 0 8px; pointer-events: none; }
 #selection, .range-mark { position: absolute; top: 0; bottom: 0; background: var(--range); pointer-events: none; }
 #selection { border-left: 2px solid var(--mark); border-right: 2px solid var(--mark); }
 .point-mark { position: absolute; top: -4px; bottom: -4px; width: 3px; margin-left: -1px; background: var(--mark); pointer-events: none; }
 .tag { position: absolute; top: -20px; transform: translateX(-50%); font-size: 0.75rem; font-weight: 700; color: var(--mark); pointer-events: none; }
 .chip { display: inline-block; min-width: 1.6em; text-align: center; font-weight: 700; color: var(--accent-text); background: var(--mark); border-radius: 6px; padding: 0 6px; }
-#cursor { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--accent); pointer-events: none; }
+#cursor { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--text); pointer-events: none; }
+#cursor::before { content: ''; position: absolute; top: -2px; left: -4px; border: 5px solid transparent; border-top: 8px solid var(--text); }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; }
 ul#marks { list-style: none; padding: 0; margin: 0 0 12px; }
 ul#marks li { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 0; border-bottom: 1px solid var(--line); }
-ul#marks li .what { flex: 1 1 200px; }
+ul#marks li .what { flex: 1 1 200px; color: var(--accent); padding: 4px; text-align: left; border-color: transparent; }
+ul#marks li .what:hover { text-decoration: underline; }
 select, textarea { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
+select { max-width: 100%; }
 textarea { width: 100%; min-height: 64px; resize: vertical; }
 .footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
-#saveState { color: var(--muted); font-size: 0.9rem; }
-#result { margin-top: 12px; font-weight: 600; }
-#result.ok { color: var(--ok); } #result.bad { color: var(--bad); }
+#saveState { color: var(--muted); font-size: 0.9rem; flex: 1 1 12em; }
+#result:not(:empty) { margin-top: 12px; font-weight: 600; }
+#result.ok { color: var(--ok); } #result.bad, #saveState.bad { color: var(--bad); }
+#conflict { margin-top: 12px; border-left: 3px solid var(--mark); background: var(--bg); }
+#savedDraft { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0 12px; }
+.footer button:last-child { margin-left: auto; }
 .empty { color: var(--muted); }
+#versionLabel { color: var(--accent); font-weight: 600; margin-bottom: 8px; overflow-wrap: anywhere; }
+@media (max-width: 520px) {
+  main { padding: 14px 10px 32px; }
+  .panel { padding: 12px; margin-bottom: 10px; }
+  .time { margin-left: 0; font-size: .9rem; }
+  .transport { gap: 8px; }
+  #ruler span:nth-child(even) { display: none; }
+  ul#marks li select { flex: 1 1 8em; min-width: 0; }
+  ul#marks li .what { flex-basis: calc(100% - 3em); }
+}
 </style>
 </head>
 <body>
 <main>
   <h1 id="title">Loading…</h1>
-  <p class="note">This preview uses a reference sound source. It may differ from the target console.</p>
-  <div id="older" class="banner" hidden>A newer version is available. Marks on this page will still refer to the version you hear here.</div>
+  <button id="reload" hidden>Try again</button>
+  <div id="review" hidden>
+  <p class="note">Reference preview · The target console may sound different.</p>
+  <div id="older" class="banner" hidden>A newer version is available. <a id="newest">Open it</a> or stay here. Marks stay with this version.</div>
 
   <section class="panel">
+    <div id="versionLabel" hidden></div>
     <div class="versions" id="versions" aria-label="Version to hear"></div>
     <div class="transport">
       <button id="play" class="primary">▶ Play</button>
+      <button id="repeat" aria-pressed="false">Repeat</button>
       <span class="time"><span id="now">00:00.000</span> / <span id="total">00:00.000</span></span>
     </div>
-    <div id="bar" aria-label="Playback position. Click to seek or drag to select a range.">
+    <div id="audioIssue" class="banner" role="alert" hidden>
+      <span></span> <button id="retryAudio">Reload audio</button>
+    </div>
+    <div id="bar" role="slider" tabindex="0" aria-label="Playback position" aria-describedby="timelineHelp" aria-valuemin="0" aria-valuenow="0">
+      <svg id="waveform" aria-hidden="true" preserveAspectRatio="none"><path></path></svg>
       <div id="progress"></div><div id="selection" hidden></div><div id="cursor"></div>
     </div>
+    <div id="ruler" aria-hidden="true"></div>
+    <div id="matchRow" class="note" hidden><label><input type="checkbox" id="match" checked> Match loudness across versions</label></div>
     <p id="otherMarks" class="note" hidden></p>
     <div class="actions">
       <button id="markNow">Mark this moment</button>
       <button id="rangeToggle">Start range</button>
-      <button id="markRange" disabled>Mark selected range</button>
-      <button id="replay" disabled>Replay selected range</button>
+    </div>
+    <div id="rangeActions" hidden>
+      <div id="rangeTime"></div>
+      <div class="actions">
+        <button id="markRange">Mark selected range</button>
+        <button id="replay">Replay selected range</button>
+        <button id="clearRange">Clear selection</button>
+      </div>
     </div>
   </section>
 
   <section class="panel">
     <h2 style="font-size:1.05rem;margin:0 0 4px">Marks <span id="markCount"></span></h2>
-    <p class="note" style="margin:0 0 8px">Mark several places and send them together. During playback, use Start range and End range, or drag on the bar. Mark names (A, B…) stay the same when other marks are removed, so you can refer to them in comments, such as “B jumps out.”</p>
+    <p class="note" id="timelineHelp" style="margin:0 0 8px">Drag to select a range or use the arrow keys to seek. Select a mark to return to it.</p>
     <ul id="marks"></ul>
-    <label for="text" class="note" style="display:block;margin:0 0 4px">Add a comment (optional) — for example, “The accompaniment jumps here.”</label>
-    <textarea id="text"></textarea>
+    <label for="text" class="note" style="display:block;margin:0 0 4px">Comment (optional)</label>
+    <textarea id="text" placeholder="For example, “The accompaniment jumps at B.”"></textarea>
+    <div id="conflict" class="banner" hidden>
+      <strong>Another window changed this draft.</strong> Your edits are still above.
+      <div id="savedDraft"></div>
+      <div class="actions">
+        <button id="useSaved">Use saved draft</button>
+        <button id="keepMine">Save my draft instead</button>
+      </div>
+    </div>
     <div class="footer">
-      <span id="saveState"></span>
-      <button id="deliver" class="primary">Send to AI</button>
+      <span id="saveState" role="status"></span>
+      <button id="retrySave" hidden>Retry save</button>
+      <button id="deliver" class="primary" disabled>Send to AI</button>
     </div>
     <div id="result" role="status"></div>
   </section>
+  </div>
 </main>
 <audio id="audio" preload="auto"></audio>
 <script>
@@ -95,10 +149,103 @@ const parts = location.pathname.split('/').filter(Boolean);
 const project = decodeURIComponent(parts[1]), presentation = decodeURIComponent(parts[2]);
 const api = `/api/review/${encodeURIComponent(project)}/${encodeURIComponent(presentation)}`;
 const audio = document.getElementById('audio');
+const audioIssue = document.getElementById('audioIssue');
+function audioError(message) {
+  audioIssue.querySelector('span').textContent = message;
+  audioIssue.hidden = false;
+}
+function playAudio() {
+  return audio.play().catch(error => {
+    // A rapid seek or version change can cancel the previous play request.
+    if (error.name !== 'AbortError') audioError('Playback failed. Your draft is still here.');
+  });
+}
 let page = null, current = 0, marks = [], selection = null, stopAt = null, saveTimer = null, rangeStart = null;
 
+// Playback goes through the audio element, except while repeating: an audio
+// element leaves a gap at the return, a looping buffer does not.
+// `repeating` is the running repeat; `wantsRepeat` also covers one still loading.
+let repeating = null, wantsRepeat = false;
+// Where a version still loading will start, and whether it will play.
+let loading = null;
+const position = () => {
+  if (!repeating) return loading ? loading.time : audio.currentTime;
+  const { context, start, end, startedAt } = repeating;
+  return start + Math.max(0, context.currentTime - startedAt) % (end - start);
+};
+const isPlaying = () => (repeating ? repeating.context.state === 'running' : !audio.paused);
+const seek = (seconds) => {
+  const play = isPlaying();
+  stopAt = null;
+  stopRepeat();
+  if (loading) loading.time = seconds;
+  audio.currentTime = seconds;
+  if (play) playAudio();
+};
+const volume = () => {
+  const levels = page.items.map((it) => it.loudness_lufs).filter((l) => typeof l === 'number');
+  const own = item().loudness_lufs;
+  if (!document.getElementById('match').checked || levels.length < 2 || typeof own !== 'number') return 1;
+  return 10 ** ((Math.min(...levels) - own) / 20);
+};
+function showPlaying() { document.getElementById('play').textContent = isPlaying() ? '❚❚ Pause' : '▶ Play'; }
+function applyVolume() {
+  audio.volume = volume();
+  if (repeating) repeating.gain.gain.value = volume();
+}
+// The selected range, the music's loop, or the whole file, in seconds.
+function repeatRange() {
+  const it = item();
+  if (selection) return selection;
+  if (it.repeat_samples) return it.repeat_samples.map((s) => s / it.sample_rate);
+  return [0, durationOf(it)];
+}
+let repeatRequest = 0;
+async function startRepeat() {
+  const it = item(), request = ++repeatRequest;
+  wantsRepeat = true;
+  let context;
+  try {
+    context = new AudioContext({ sampleRate: it.sample_rate });
+    const data = await (await fetch(`/audio/${it.object}`)).arrayBuffer();
+    const buffer = await context.decodeAudioData(data);
+    if (request !== repeatRequest) { context.close(); return; }
+    const [start, end] = repeatRange();
+    const source = new AudioBufferSourceNode(context, { buffer, loop: true, loopStart: start, loopEnd: end });
+    const gain = new GainNode(context, { gain: volume() });
+    source.connect(gain).connect(context.destination);
+    context.onstatechange = showPlaying;
+    stopAt = null;
+    audio.pause();
+    await context.resume();
+    if (request !== repeatRequest) { context.close(); return; }
+    const startedAt = context.currentTime;
+    source.start(startedAt, start);
+    repeating = { context, gain, start, end, startedAt };
+  } catch (error) {
+    context?.close();
+    if (request !== repeatRequest) return;
+    wantsRepeat = false;
+    audioError('Could not repeat this audio.');
+  }
+  render(); showPlaying();
+}
+// Ends repeating where it was heard; `resume` plays on from there.
+function stopRepeat(resume = false) {
+  repeatRequest += 1;
+  wantsRepeat = false;
+  if (!repeating) return;
+  const at = position(), play = resume && isPlaying();
+  repeating.context.onstatechange = null;
+  repeating.context.close();
+  repeating = null;
+  audio.currentTime = at;
+  if (play) playAudio();
+  render(); showPlaying();
+}
+
 const fmt = (seconds) => {
-  const s = Math.max(0, seconds);
+  const s = Math.round(Math.max(0, seconds) * 1000) / 1000;
   const m = Math.floor(s / 60);
   return `${String(m).padStart(2, '0')}:${(s - m * 60).toFixed(3).padStart(6, '0')}`;
 };
@@ -113,10 +260,28 @@ const toSample = (seconds, it) => Math.min(it.length_samples - 1, Math.max(0, Ma
 
 function voiceName(voice) { return voice.role ? `${voice.role}` : voice.id; }
 
+// Display only. Seeking, selection and marks always use this render's clock.
+function drawTimeline(it) {
+  const svg = document.getElementById('waveform');
+  const peaks = it.waveform || [];
+  svg.setAttribute('viewBox', `0 -255 ${peaks.length || 1} 510`);
+  svg.querySelector('path').setAttribute('d', peaks.map((v, i) => `M${i+.5} ${-v}V${v}`).join(''));
+  const duration = durationOf(it);
+  document.getElementById('ruler').replaceChildren(...[0, 1, 2, 3, 4].map(i => {
+    const label = document.createElement('span');
+    label.style.left = (i * 25) + '%';
+    const seconds = duration * i / 4;
+    label.textContent = duration < 1 ? Math.round(seconds * 1000) + ' ms'
+      : duration < 60 ? Number(seconds.toFixed(2)) + ' s' : fmt(seconds).slice(0, 5);
+    return label;
+  }));
+}
+
 function render() {
   const it = item(), duration = durationOf(it);
   document.getElementById('total').textContent = fmt(duration);
   const bar = document.getElementById('bar');
+  bar.setAttribute('aria-valuemax', String(duration));
   bar.querySelectorAll('.point-mark,.range-mark,.tag').forEach((e) => e.remove());
   for (const mark of marks.filter((m) => m.render === it.render)) {
     const left = (mark.start_sample / it.length_samples) * 100;
@@ -145,17 +310,20 @@ function render() {
   const elsewhere = marks.filter((m) => m.render !== it.render);
   const other = document.getElementById('otherMarks');
   other.hidden = elsewhere.length === 0;
-  other.textContent = elsewhere.length
-    ? `${elsewhere.length} marks belong to other versions (${elsewhere.map((m) => m.label).filter(Boolean).join(', ')}). Select a version or a mark below to view them. Each version has its own timing.`
-    : '';
+  const names = elsewhere.map(m => m.label).filter(Boolean).join(', ');
+  other.textContent = (elsewhere.length === 1 ? `Mark ${names} is on another version.` : `Marks ${names} are on other versions.`)
+    + ' Select a mark below to open its version.';
   const sel = document.getElementById('selection');
   sel.hidden = !selection;
   if (selection) {
     sel.style.left = `${(selection[0] / duration) * 100}%`;
     sel.style.width = `${((selection[1] - selection[0]) / duration) * 100}%`;
   }
-  document.getElementById('markRange').disabled = !selection;
-  document.getElementById('replay').disabled = !selection;
+  document.getElementById('rangeActions').hidden = !selection;
+  document.getElementById('rangeTime').textContent = selection ? selection.map(fmt).join(' – ') : '';
+  const repeat = document.getElementById('repeat');
+  repeat.textContent = selection ? 'Repeat selected range' : it.repeat_samples ? 'Repeat loop' : 'Repeat';
+  repeat.setAttribute('aria-pressed', String(repeating !== null));
 
   const toggle = document.getElementById('rangeToggle');
   toggle.textContent = rangeStart === null ? 'Start range' : `End range (from ${fmt(rangeStart)})`;
@@ -175,21 +343,30 @@ function render() {
     const chip = document.createElement('span');
     chip.className = 'chip';
     chip.textContent = mark.label || '';
-    const what = document.createElement('span');
+    const what = document.createElement('button');
     what.className = 'what';
     const at = fmt(mark.start_sample / it2.sample_rate);
     what.textContent = mark.end_sample ? `${it2.label} · ${at} ~ ${fmt(mark.end_sample / it2.sample_rate)}` : `${it2.label} · around ${at}`;
-    what.style.cursor = 'pointer';
     what.title = 'Go to this position';
-    what.onclick = () => { select(page.items.indexOf(it2), false); audio.currentTime = mark.start_sample / it2.sample_rate; };
+    what.setAttribute('aria-label', `Mark ${mark.label || index+1}, ${what.textContent}`);
+    what.onclick = () => {
+      if (it2 !== item()) select(page.items.indexOf(it2), false);
+      rangeStart = null;
+      selection = mark.end_sample ? [mark.start_sample / it2.sample_rate, mark.end_sample / it2.sample_rate] : null;
+      seek(mark.start_sample / it2.sample_rate);
+      render();
+      bar.focus();
+    };
     const voice = document.createElement('select');
-    voice.setAttribute('aria-label', 'Voice (optional)');
-    voice.innerHTML = '<option value="">Not sure which voice</option>' +
-      it2.voices.map((v) => `<option value="${v.id}">${voiceName(v)}</option>`).join('');
+    voice.setAttribute('aria-label', `Voice for mark ${mark.label || index+1} (optional)`);
+    // Voice names come from the project, possibly someone else's: never as markup.
+    voice.append(new Option('Not sure which voice', ''), ...it2.voices.map((v) => new Option(voiceName(v), v.id)));
     voice.value = mark.voice || '';
-    voice.onchange = () => { mark.voice = voice.value || null; scheduleSave(); };
+    // Keep earlier snapshots immutable while a save or send is in flight.
+    voice.onchange = () => { marks[index] = { ...marks[index], voice: voice.value || null }; scheduleSave(); };
     const remove = document.createElement('button');
     remove.textContent = 'Remove mark';
+    remove.setAttribute('aria-label', 'Remove mark ' + (mark.label || index+1));
     remove.onclick = () => { marks.splice(index, 1); render(); scheduleSave(); };
     // Source renders have no voices to single out.
     if (it2.voices.length) li.append(chip, what, voice, remove); else li.append(chip, what, remove);
@@ -198,61 +375,231 @@ function render() {
 }
 
 function select(index, keepTime = true) {
-  const time = audio.currentTime || 0;
-  const wasPlaying = !audio.paused;
+  // A switch while another version loads continues what that one would do.
+  const time = loading ? loading.time : position() || 0;
+  const again = keepTime && wantsRepeat;
+  const play = (loading ? loading.play : isPlaying()) && !again;
+  stopRepeat();
+  stopAt = null;
   current = index;
-  selection = null;
+  // A repeated range is compared across versions, so it stays.
+  if (!again || !selection || selection[1] > durationOf(item())) selection = null;
   rangeStart = null;
+  audioIssue.hidden = true;
+  drawTimeline(item());
   document.querySelectorAll('#versions button').forEach((b, i) => b.setAttribute('aria-pressed', String(i === index)));
   audio.src = `/audio/${item().object}`;
+  const mine = loading = { time: keepTime ? Math.min(time, durationOf(item())) : 0, play };
   audio.addEventListener('loadedmetadata', () => {
-    if (keepTime) audio.currentTime = Math.min(time, durationOf(item()));
-    if (wasPlaying) audio.play();
+    if (loading !== mine) return;
+    loading = null;
+    audio.currentTime = Math.min(mine.time, durationOf(item()));
+    if (mine.play) playAudio();
   }, { once: true });
+  applyVolume();
   render();
+  if (again) startRepeat();
 }
 
 function tick() {
   if (page) {
     const it = item();
-    const pct = Math.min(100, (audio.currentTime / durationOf(it)) * 100);
+    const pct = Math.min(100, (position() / durationOf(it)) * 100);
     document.getElementById('progress').style.width = `${pct}%`;
     document.getElementById('cursor').style.left = `${pct}%`;
-    document.getElementById('now').textContent = fmt(audio.currentTime);
+    const at = position();
+    document.getElementById('now').textContent = fmt(at);
+    const value = String(Math.min(durationOf(it), Number(at.toFixed(3))));
+    if (bar.getAttribute('aria-valuenow') !== value) {
+      bar.setAttribute('aria-valuenow', value);
+      bar.setAttribute('aria-valuetext', fmt(at));
+    }
     if (stopAt !== null && audio.currentTime >= stopAt) { audio.pause(); stopAt = null; }
   }
   requestAnimationFrame(tick);
 }
 
-function scheduleSave() {
-  document.getElementById('saveState').textContent = 'Saving…';
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(saveDraft, 300);
-}
+const comment = document.getElementById('text');
+const send = document.getElementById('deliver');
+const status = document.getElementById('saveState');
+const result = document.getElementById('result');
+const retrySave = document.getElementById('retrySave');
+const conflict = document.getElementById('conflict');
 
-async function saveDraft() {
+// At most one save can reach the server at a time. A delivery waits for that
+// save, then reserves the queue until the outcome of that exact click is known.
+let version, changes = 0, textChanges = 0, saved = 0, saving = null, sending = false;
+let pending = null, otherDraft = null;
+function snapshot() { return { marks: [...marks], text: comment.value || null, changes, textChanges }; }
+function showStatus(message, failed = false) {
+  status.textContent = message;
+  status.className = failed ? 'bad' : '';
+  retrySave.hidden = !failed || !!otherDraft || !!pending;
+  send.disabled = sending || !!otherDraft || (!pending && !marks.length && !comment.value);
+  send.textContent = sending ? 'Sending…' : pending ? 'Check delivery' : 'Send to AI';
+}
+function restore(data) {
+  version = data.draft_version;
+  marks = data.draft?.marks || [];
+  comment.value = data.draft?.text || '';
+  saved = changes;
+  otherDraft = null;
+  conflict.hidden = true;
+  render();
+  showStatus(marks.length || comment.value ? 'Draft saved' : '');
+}
+function showConflict(data) {
+  pending = null;
+  otherDraft = data;
+  const lines = (data.draft?.marks || []).map(m => {
+    const it = page.items.find(i => i.render === m.render);
+    const range = fmt(m.start_sample / it.sample_rate) + (m.end_sample ? ' – ' + fmt(m.end_sample / it.sample_rate) : '');
+    const voice = it.voices.find(v => v.id === m.voice);
+    return [m.label, it.label, range, voice && voiceName(voice)].filter(Boolean).join(' · ');
+  });
+  if (data.draft?.text) lines.push(data.draft.text);
+  document.getElementById('savedDraft').textContent = lines.length
+    ? 'Saved in the other window\n' + lines.join('\n') : 'The other window has no unsent feedback.';
+  document.getElementById('useSaved').textContent = lines.length ? 'Use saved draft' : 'Discard my edits';
+  conflict.hidden = false;
+  showStatus('Choose which draft to keep before sending.', true);
+}
+document.getElementById('useSaved').onclick = () => restore(otherDraft);
+document.getElementById('keepMine').onclick = () => {
+  version = otherDraft.draft_version;
+  otherDraft = null;
+  conflict.hidden = true;
+  changes++;
+  autosave();
+};
+function scheduleSave() {
+  changes++;
+  clearTimeout(saveTimer);
+  if (otherDraft) return;
+  if (sending || pending) {
+    showStatus('New edits will save after delivery is confirmed.');
+    return;
+  }
+  result.textContent = '';
+  showStatus('Saving…');
+  saveTimer = setTimeout(autosave, 300);
+}
+async function writeDraft(draft) {
   try {
-    const response = await fetch(`${api}/draft`, {
+    const response = await fetch(api + '/draft', {
       method: 'PUT', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ marks, text: document.getElementById('text').value || null }),
+      body: JSON.stringify({ draft_version: version, marks: draft.marks, text: draft.text }),
     });
-    if (!response.ok) throw new Error(await response.text());
-    document.getElementById('saveState').textContent = 'Draft saved';
+    const body = await response.json();
+    if (body.diagnostics?.[0]?.code === 'draft_changed') {
+      showConflict(body.result);
+      return false;
+    }
+    if (!response.ok || body.status !== 'ok') throw new Error();
+    version = body.result.draft_version;
+    saved = draft.changes;
+    if (!sending && saved === changes) showStatus('Draft saved');
     return true;
-  } catch (error) {
-    document.getElementById('saveState').textContent = 'Could not save draft — please try again';
+  } catch {
+    showStatus('Could not save. Keep this page open and try again.', true);
     return false;
   }
+}
+async function autosave() {
+  clearTimeout(saveTimer);
+  if (saving || sending || pending || otherDraft || changes === saved) return;
+  const draft = snapshot();
+  showStatus('Saving…');
+  saving = writeDraft(draft);
+  await saving;
+  saving = null;
+  if (changes !== draft.changes) autosave();
+}
+retrySave.onclick = autosave;
+window.addEventListener('beforeunload', event => {
+  if (changes !== saved || otherDraft || sending || pending) {
+    event.preventDefault();
+    event.returnValue = true;
+  }
+});
+
+async function deliver() {
+  if (send.disabled) return;
+  clearTimeout(saveTimer);
+  sending = true;
+  result.textContent = '';
+  showStatus(pending ? 'Checking delivery…' : 'Sending your feedback…');
+  try {
+    if (!pending) {
+      // No await before this copy. Changes to a voice replace the mark object.
+      const clicked = snapshot();
+      if (saving && !(await saving)) return;
+      if (otherDraft) return;
+      if (saved !== clicked.changes && !(await writeDraft(clicked))) return;
+      const id = window.crypto?.randomUUID?.() || Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+      pending = { clicked, body: JSON.stringify({ delivery_id: id, draft_version: version }) };
+    }
+    let body;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const response = await fetch(api + '/deliver', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: pending.body,
+        });
+        body = await response.json();
+        if (!response.ok && body.status !== 'blocked') throw new Error();
+        break;
+      } catch (error) { if (attempt === 2) throw error; }
+    }
+    if (body.status === 'blocked') {
+      pending = null;
+      if (body.diagnostics?.[0]?.code === 'draft_changed') return showConflict(body.result);
+      result.className = 'bad';
+      result.textContent = 'Nothing sent. ' + body.summary;
+      showStatus('');
+      return;
+    }
+    if (body.status !== 'ok') throw new Error();
+    const { clicked } = pending;
+    pending = null;
+    version = body.result.draft_version;
+    marks = marks.filter(m => !clicked.marks.includes(m));
+    if (textChanges === clicked.textChanges) comment.value = '';
+    render();
+    result.className = 'ok';
+    result.textContent = 'Sent. Return to the conversation and ask the AI to review your feedback.';
+    showStatus('');
+  } catch {
+    showStatus('Delivery is unconfirmed. Check again to avoid sending twice.', true);
+  } finally {
+    sending = false;
+    showStatus(status.textContent, status.className === 'bad');
+    if (!pending && !otherDraft && saved !== changes && retrySave.hidden) autosave();
+  }
+}
+
+function showNewest(state) {
+  document.getElementById('older').hidden = state.is_latest;
+  if (state.latest) document.getElementById('newest').href = `/review/${encodeURIComponent(project)}/${encodeURIComponent(state.latest)}`;
+}
+
+// A version presented while this page is open is announced, never opened.
+async function checkForNewer() {
+  if (!page || document.hidden) return;
+  try {
+    const response = await fetch(api);
+    if (response.ok) showNewest((await response.json()).page);
+  } catch (error) { /* the server may be restarting; the next check tells */ }
 }
 
 async function load() {
   const response = await fetch(api);
-  if (!response.ok) { document.getElementById('title').textContent = 'Could not open this page'; return; }
+  if (!response.ok) throw new Error();
   const data = await response.json();
   page = data.page;
   document.title = page.title || 'Listen and mark';
   document.getElementById('title').textContent = page.title || 'Listen and mark';
-  document.getElementById('older').hidden = page.is_latest;
+  showNewest(page);
+  document.getElementById('matchRow').hidden = page.items.filter((it) => typeof it.loudness_lufs === 'number').length < 2;
   const versions = document.getElementById('versions');
   page.items.forEach((it, i) => {
     const button = document.createElement('button');
@@ -260,12 +607,28 @@ async function load() {
     button.onclick = () => select(i);
     versions.appendChild(button);
   });
-  if (page.items.length < 2) versions.hidden = true;
-  if (data.draft) { marks = data.draft.marks || []; document.getElementById('text').value = data.draft.text || ''; }
+  if (page.items.length === 1) {
+    versions.hidden = true;
+    const label = document.getElementById('versionLabel');
+    label.textContent = page.items[0].label;
+    label.hidden = !label.textContent || label.textContent === page.title;
+  }
   select(0, false);
+  restore(data);
+  document.getElementById('review').hidden = false;
 }
 
 const bar = document.getElementById('bar');
+bar.addEventListener('keydown', e => {
+  const duration = durationOf(item());
+  const step = Math.max(1 / item().sample_rate, Math.min(duration / 100, 0.1)) * (e.shiftKey ? 10 : 1);
+  const target = { ArrowLeft: position() - step, ArrowRight: position() + step,
+    ArrowDown: position() - step, ArrowUp: position() + step, Home: 0, End: duration }[e.key];
+  if (target === undefined) return;
+  e.preventDefault();
+  seek(Math.min(duration, Math.max(0, target)));
+});
+bar.addEventListener('pointercancel', () => { dragStart = null; selection = null; render(); });
 let dragStart = null;
 const barTime = (event) => {
   const rect = bar.getBoundingClientRect();
@@ -280,30 +643,40 @@ bar.addEventListener('pointermove', (e) => {
 bar.addEventListener('pointerup', (e) => {
   const t = barTime(e);
   if (selection && dragStart !== null && Math.abs(t - dragStart) > durationOf(item()) * 0.005) {
-    audio.currentTime = selection[0];
-  } else { selection = null; audio.currentTime = t; render(); }
+    seek(selection[0]); render();
+  } else { selection = null; seek(t); render(); }
   dragStart = null;
 });
 
-document.getElementById('play').onclick = () => (audio.paused ? audio.play() : audio.pause());
-audio.addEventListener('play', () => { document.getElementById('play').textContent = '❚❚ Pause'; });
-audio.addEventListener('pause', () => { document.getElementById('play').textContent = '▶ Play'; });
+document.getElementById('play').onclick = () => {
+  if (repeating) return isPlaying() ? repeating.context.suspend() : repeating.context.resume();
+  if (loading) loading.play = audio.paused;
+  return audio.paused ? playAudio() : audio.pause();
+};
+audio.addEventListener('play', showPlaying);
+audio.addEventListener('pause', showPlaying);
+audio.addEventListener('error', () => audioError('Could not load the audio. Your draft is still here.'));
+document.getElementById('retryAudio').onclick = () => select(current);
+document.getElementById('repeat').onclick = () => (wantsRepeat ? stopRepeat(true) : startRepeat());
+document.getElementById('match').onchange = applyVolume;
 document.getElementById('markNow').onclick = () => {
-  addMark({ render: item().render, start_sample: toSample(audio.currentTime, item()), voice: null });
+  addMark({ render: item().render, start_sample: toSample(position(), item()), voice: null });
   render(); scheduleSave();
 };
 document.getElementById('markRange').onclick = () => {
   const it = item();
   const start = toSample(selection[0], it), end = Math.max(start + 1, Math.min(it.length_samples, Math.round(selection[1] * it.sample_rate)));
   addMark({ render: it.render, start_sample: start, end_sample: end, voice: null });
-  selection = null; render(); scheduleSave();
+  if (!wantsRepeat) selection = null;
+  render(); scheduleSave();
 };
 document.getElementById('rangeToggle').onclick = () => {
   const it = item();
   if (rangeStart === null) {
-    rangeStart = audio.currentTime;
+    rangeStart = position();
   } else {
-    const [from, to] = [Math.min(rangeStart, audio.currentTime), Math.max(rangeStart, audio.currentTime)];
+    const now = position();
+    const [from, to] = [Math.min(rangeStart, now), Math.max(rangeStart, now)];
     const start = toSample(from, it);
     const end = Math.max(start + 1, Math.min(it.length_samples, Math.round(to * it.sample_rate)));
     addMark({ render: it.render, start_sample: start, end_sample: end, voice: null });
@@ -312,45 +685,26 @@ document.getElementById('rangeToggle').onclick = () => {
   }
   render();
 };
-document.getElementById('replay').onclick = () => { audio.currentTime = selection[0]; stopAt = selection[1]; audio.play(); };
-document.getElementById('text').addEventListener('input', scheduleSave);
-document.getElementById('deliver').onclick = async () => {
-  const result = document.getElementById('result');
-  const button = document.getElementById('deliver');
-  button.disabled = true;
-  clearTimeout(saveTimer);
-  // randomUUID exists only in secure contexts; any unique text works as a retry key.
-  const deliveryId = window.crypto && crypto.randomUUID
-    ? crypto.randomUUID()
-    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-  try {
-    if (!(await saveDraft())) throw new Error('draft');
-    let response = null;
-    for (let attempt = 0; attempt < 3 && !response; attempt++) {
-      try { response = await fetch(`${api}/deliver`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ delivery_id: deliveryId }) }); }
-      catch (error) { if (attempt === 2) throw error; }
-    }
-    const body = await response.json();
-    if (!response.ok || body.status !== 'ok') throw new Error(body.summary || 'failed');
-    marks = []; document.getElementById('text').value = ''; render();
-    document.getElementById('saveState').textContent = '';
-    result.className = 'ok';
-    result.textContent = 'Sent. Return to the conversation and ask the AI to review your feedback.';
-  } catch (error) {
-    result.className = 'bad';
-    result.textContent = error.message === 'there is nothing to deliver yet'
-      ? 'Add a mark or comment before sending.'
-      : 'Could not send. Your marks are still here; please try again shortly.';
-  } finally { button.disabled = false; }
+document.getElementById('replay').onclick = () => { seek(selection[0]); stopAt = selection[1]; playAudio(); };
+document.getElementById('clearRange').onclick = () => {
+  stopRepeat(true); selection = null; stopAt = null; render(); bar.focus();
 };
+comment.addEventListener('input', () => { textChanges++; scheduleSave(); });
+send.onclick = deliver;
 document.addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT') return;
+  if (!page || e.target.matches('textarea,select,input') || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.code === 'Space' && e.target.matches('button,a')) return;
   if (e.code === 'Space') { e.preventDefault(); document.getElementById('play').click(); }
   if (e.key === 'm' || e.key === 'M') document.getElementById('markNow').click();
   if (e.key === 'r' || e.key === 'R') document.getElementById('rangeToggle').click();
 });
 requestAnimationFrame(tick);
-load();
+setInterval(checkForNewer, 15000);
+document.getElementById('reload').onclick = () => location.reload();
+load().catch(() => {
+  document.getElementById('title').textContent = 'Could not open this review. Check that Tunemend is running.';
+  document.getElementById('reload').hidden = false;
+});
 </script>
 </body>
 </html>

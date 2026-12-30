@@ -649,3 +649,79 @@ fn binding_candidates_rank_container_banks_by_coverage() {
     );
     assert_eq!(location, "/bank_source");
 }
+
+#[test]
+fn discovery_bounds_the_work_over_nested_headers() {
+    // Each pQES header is also score data for the one before it, and no score
+    // ends, so every candidate reads to the end of the file.
+    let mut container = b"XXXX".to_vec();
+    for _ in 0..8000 {
+        container.extend(b"pQES\0\0\0\x01\0\x30\x07\x21\x20\x04\x02");
+        container.extend([0x00, 0x90, 0x3C, 0x40]);
+    }
+    let hint = tunemend::psx_seq::discovery_hint(&container).expect("the early stop is reported");
+    assert_eq!(hint["count"], 0);
+    let stopped = hint["scan_stopped"]["offset"].as_u64().unwrap() as usize;
+    assert!(stopped > 4 && stopped < container.len());
+    assert_eq!(&container[stopped..stopped + 4], b"pQES");
+    // Separate members never use the budget up.
+    let members = song().repeat(2000);
+    let hint = tunemend::psx_seq::discovery_hint(&[b"XXXX".to_vec(), members].concat()).unwrap();
+    assert_eq!(hint["count"], 2000);
+    assert!(hint.get("scan_stopped").is_none());
+}
+
+#[test]
+fn declared_vag_readings_make_an_open_region_playable() {
+    let root = workspace("readings");
+    let mut s = Service::new(&root);
+    let (vh, mut vb) = bank(false);
+    vb[17] = 0; // no loop-start flag, although the region repeats
+    vb[32] = 0x1D; // reserved shift 13
+    let h = load(&mut s, &root, "bank.vh", &vh);
+    let b = load(&mut s, &root, "bank.vb", &vb);
+    let bank = call(
+        &mut s,
+        "load_vab_bank",
+        json!({"job_id": "bank", "header": {"source": h}, "body": {"source": b}}),
+    )["bank"]
+        .clone();
+    let src = load(&mut s, &root, "song.seq", &song());
+    let id = call(
+        &mut s,
+        "load_psx_sequence",
+        json!({"job_id": "seq", "sequence": {"source": src}}),
+    )["sequence"]
+        .clone();
+    let render = |job: &str, readings: Value| json!({"job_id": job, "sequence": id, "bank": bank, "loop_repeats": 0, "vag_readings": readings});
+    let silent = call(&mut s, "render_psx_sequence", render("plain", json!([])));
+    assert_eq!(silent["render"]["voices_started"], 0);
+    let skipped = silent["render"]["skipped_notes"].to_string();
+    assert!(skipped.contains("shift 13 is reserved"), "{skipped}");
+    let heard = call(
+        &mut s,
+        "render_psx_sequence",
+        render(
+            "declared",
+            json!([{"vag": 1, "loop_offset": 16, "reserved_shift_as_9": true}]),
+        ),
+    );
+    assert_eq!(heard["render"]["voices_started"], 2);
+    assert_eq!(heard["render"]["skipped_notes"]["count"], 0);
+    assert_eq!(
+        heard["render"]["vag_readings"][0]["reserved_shift_blocks"],
+        1
+    );
+    for (job, readings) in [
+        (
+            "twice",
+            json!([{"vag": 1, "loop_offset": 16, "reserved_shift_as_9": true},
+            {"vag": 1, "loop_offset": 16, "reserved_shift_as_9": true}]),
+        ),
+        ("unknown", json!([{"vag": 9, "reserved_shift_as_9": true}])),
+        ("partial", json!([{"vag": 1, "reserved_shift_as_9": true}])),
+    ] {
+        let (_, message, _) = refusal(&mut s, "render_psx_sequence", render(job, readings));
+        assert!(message.contains("vag_readings"), "{job}: {message}");
+    }
+}

@@ -487,11 +487,7 @@ impl Service {
         }
         let mut files = BTreeMap::new();
         for (path, hash) in &record.members {
-            let bytes = std::fs::read(store.object_path(hash))
-                .map_err(|e| ToolResponse::error(e.to_string()))?;
-            if sha256_hex(&bytes) != *hash {
-                return Err(ToolResponse::error("observation member identity mismatch"));
-            }
+            let bytes = store.read_object(hash)?;
             files.insert(path.clone(), bytes);
         }
         Ok((record, files))

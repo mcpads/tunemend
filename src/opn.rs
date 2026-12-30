@@ -365,6 +365,16 @@ impl Channel {
             .all(|&n| self.slots[NAMED_SLOT[n]].level(0, 0) >= MAX_ATTENUATION)
     }
     fn render(&mut self, am: u32, pm_ratio: f64) -> i32 {
+        // At full attenuation every operator outputs 0 at any phase. Outside
+        // an attack only a key-on, which restarts the phase, ends that state.
+        let idle = |s: &Operator| {
+            s.attenuation == MAX_ATTENUATION && !matches!(s.envelope, Envelope::Attack)
+        };
+        if self.slots.iter().all(idle) {
+            self.feedback_history = [0, self.feedback_history[0]];
+            self.previous = [0; 4];
+            return 0;
+        }
         let algorithm = usize::from(self.algorithm_feedback & 7);
         let feedback = u32::from((self.algorithm_feedback >> 3) & 7);
         let ams = (self.output_control >> 4) & 3;
@@ -1220,6 +1230,22 @@ pub fn resample(frames: &[[i16; 2]], input_rate: f64, output_rate: u32) -> (Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_attack_advances_the_phase_before_it_is_heard() {
+        let mut channel = Channel::new();
+        channel.fnum = 1000;
+        channel.block = 4;
+        for op in &mut channel.slots {
+            op.regs[0] = 1;
+        }
+        channel.render(0, 1.0);
+        assert!(channel.slots.iter().all(|s| s.phase == 0), "idle");
+        channel.slots[0].key_on(0);
+        assert_eq!(channel.slots[0].attenuation, MAX_ATTENUATION);
+        assert_eq!(channel.render(0, 1.0), 0);
+        assert_eq!(channel.slots[0].phase, phase_increment(1000, 4, 0, 1));
+    }
 
     const RATE_CLOCK: u32 = 7_670_454;
 

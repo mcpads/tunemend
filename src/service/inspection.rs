@@ -100,7 +100,28 @@ impl Service {
         &mut self,
         input: CheckProjectInput,
     ) -> Result<ToolResponse, ToolResponse> {
-        let mut profile = match input.profile {
+        let (info, revision) = self.revision(&input.project, input.revision.as_deref())?;
+        let mut review = self.music_review(&info, &revision, input.measure_audio)?;
+        let found = review["findings"].as_array().map_or(0, Vec::len);
+        let advice = match found {
+            0 => "the review found nothing to point out".to_owned(),
+            1 => "the review has 1 finding to consider".to_owned(),
+            n => format!("the review has {n} findings to consider"),
+        };
+        let Some(profile) = input.profile else {
+            if input.reserved_for_effects.is_some() {
+                return Err(ToolResponse::refused(
+                    Code::InvalidRange,
+                    "/reserved_for_effects",
+                    "reserved_for_effects adjusts a profile; give one",
+                ));
+            }
+            return Ok(ToolResponse::ok(
+                format!("{}: {advice}", revision.id),
+                json!({"revision": revision.id, "review": review.take()}),
+            ));
+        };
+        let mut profile = match profile {
             ProfileChoice::Inline(profile) => profile,
             ProfileChoice::Named(name) => builtin_profiles()
                 .into_iter()
@@ -123,7 +144,6 @@ impl Service {
         if let Some(reserved) = input.reserved_for_effects {
             profile.reserved_for_effects = reserved;
         }
-        let (info, revision) = self.revision(&input.project, input.revision.as_deref())?;
         let releases = if profile.max_simultaneous_notes.is_some() {
             self.voice_releases(&revision.composition.mix, profile.chip_release_ms)
         } else {
@@ -146,10 +166,192 @@ impl Service {
                 peak.count, peak.at
             ));
         }
+        summary.push_str(&format!("; {advice}"));
         Ok(ToolResponse::ok(
             summary,
-            json!({"revision": revision.id, "report": report}),
+            json!({"revision": revision.id, "report": report, "review": review}),
         ))
+    }
+
+    /// Findings from the notes and, with `measure`, from the audio.
+    fn music_review(
+        &mut self,
+        info: &ProjectInfo,
+        revision: &Revision,
+        measure: bool,
+    ) -> Result<Value, ToolResponse> {
+        let composition = &revision.composition;
+        let mut findings = crate::music_review::review(info.timebase, composition);
+        for place in findings.iter_mut().flat_map(|f| &mut f.places) {
+            place.position = position_label(
+                info.timebase,
+                composition,
+                Rational::from_integer(place.start.into()),
+            );
+        }
+        let mut review = json!({
+            "findings": findings,
+            "note": "advice from the notes, not errors: listen to each place or explain why it is meant",
+        });
+        if measure {
+            self.audio_review(info, revision, &mut review)?;
+        }
+        Ok(review)
+    }
+
+    /// Adds voice loudness and audio findings. Voices render one at a time,
+    /// so a long piece needs memory for one voice, not for all.
+    fn audio_review(
+        &mut self,
+        info: &ProjectInfo,
+        revision: &Revision,
+        review: &mut Value,
+    ) -> Result<(), ToolResponse> {
+        use crate::measure::{loudness, round};
+        /// Enough bandwidth for K-weighting, and twice as fast as 44100 Hz.
+        const RATE: u32 = 22_050;
+        /// A voice this far below the loudest one is reported.
+        const BARELY_HEARD_LU: f64 = 20.0;
+        const QUIET: f32 = 0.001;
+        let composition = &revision.composition;
+        let layout = RenderLayout::Full { loop_passes: 1 };
+        let mut levels: Vec<(String, Option<f64>)> = Vec::new();
+        let mut unplayable = Vec::new();
+        for voice in &composition.voices {
+            let plays = composition.notes.iter().any(|n| n.voice == voice.id)
+                || composition.mix.clips.iter().any(|c| c.voice == voice.id);
+            if !plays || !composition.mix.audible(&voice.id) {
+                continue;
+            }
+            let only = [voice.id.clone()];
+            let rendered = self.revision_audio(
+                info,
+                revision,
+                &layout,
+                Some(&only),
+                RATE,
+                None,
+                SoundSource::default(),
+            );
+            let audio = match rendered {
+                Ok((audio, _, _)) => audio,
+                // One voice that cannot play must not hide the other findings.
+                Err(refusal) if refusal.status == Status::Blocked => {
+                    let reasons: Vec<&str> = refusal
+                        .diagnostics
+                        .iter()
+                        .map(|d| d.message.as_str())
+                        .collect();
+                    unplayable.push(json!({"voice": voice.id, "reasons": reasons}));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let measured = loudness::measure(&[&audio.left, &audio.right], &[1.0, 1.0], RATE);
+            // A sound shorter than one 400 ms block has no loudness, only a peak.
+            let peak = audio
+                .left
+                .iter()
+                .chain(&audio.right)
+                .fold(0.0f32, |peak, s| peak.max(s.abs()));
+            let level = measured.integrated.or((peak >= QUIET).then_some(f64::NAN));
+            levels.push((voice.id.clone(), level));
+        }
+        let loudest = levels
+            .iter()
+            .filter_map(|(_, level)| *level)
+            .filter(|level| level.is_finite())
+            .fold(f64::NEG_INFINITY, f64::max);
+        let mut found = Vec::new();
+        let silent: Vec<&String> = levels
+            .iter()
+            .filter(|(_, level)| level.is_none())
+            .map(|(voice, _)| voice)
+            .collect();
+        if !silent.is_empty() {
+            found.push(json!({"kind": "silent_voice", "count": silent.len(), "voices": silent,
+                "message": "these voices have notes but render silence; check velocity, volume, expression, mixer and instrument"}));
+        }
+        let quiet: Vec<&String> = levels
+            .iter()
+            .filter(|(_, level)| level.is_some_and(|l| loudest - l > BARELY_HEARD_LU))
+            .map(|(voice, _)| voice)
+            .collect();
+        if !quiet.is_empty() {
+            found.push(json!({"kind": "barely_heard_voice", "count": quiet.len(), "voices": quiet,
+                "message": format!("more than {BARELY_HEARD_LU} LU below the loudest voice, so probably hidden in the mix")}));
+        }
+
+        if !unplayable.is_empty() {
+            found.push(json!({"kind": "unplayable_voice", "count": unplayable.len(), "voices": unplayable,
+                "message": "these voices refuse to render, so the mix was not measured; correct them and check again"}));
+            review["findings"]
+                .as_array_mut()
+                .expect("an array")
+                .extend(found);
+            return Ok(());
+        }
+        let (mix, _, _) = self.revision_audio(
+            info,
+            revision,
+            &layout,
+            None,
+            RATE,
+            None,
+            SoundSource::default(),
+        )?;
+        let over = mix
+            .left
+            .iter()
+            .chain(&mix.right)
+            .filter(|s| s.abs() > 1.0)
+            .count();
+        if over > 0 {
+            found.push(json!({"kind": "overload", "count": over,
+                "message": "the mix passes full scale and will distort in integer files; lower the master volume"}));
+        }
+        let content = (mix.content_samples as usize).min(mix.left.len());
+        let mut places = Vec::new();
+        let mut since = 0;
+        for i in 0..=content {
+            let heard = i == content || mix.left[i].abs() >= QUIET || mix.right[i].abs() >= QUIET;
+            if heard {
+                if i - since >= RATE as usize * 3 / 2 {
+                    let at = crate::timeline::position_at_seconds(
+                        info.timebase,
+                        composition,
+                        Rational::new(since as i128, RATE.into()),
+                    );
+                    places.push(json!({
+                        "start_seconds": round(since as f64 / f64::from(RATE), 2),
+                        "end_seconds": round(i as f64 / f64::from(RATE), 2),
+                        "position": position_label(info.timebase, composition, at),
+                    }));
+                }
+                since = i + 1;
+            }
+        }
+        if !places.is_empty() {
+            let count = places.len();
+            places.truncate(crate::music_review::PLACES_LISTED);
+            found.push(json!({"kind": "silence", "count": count, "places": places,
+                "message": "the mix stays below -60 dBFS for 1.5 s or more"}));
+        }
+        let mix_level = loudness::measure(&[&mix.left, &mix.right], &[1.0, 1.0], RATE);
+        review["findings"]
+            .as_array_mut()
+            .expect("an array")
+            .extend(found);
+        review["audio"] = json!({
+            "mix_integrated_lufs": mix_level.integrated.map(|l| round(l, 1)),
+            "voices": levels.iter().map(|(voice, level)| {
+                let level = level.filter(|l| l.is_finite());
+                json!({"voice": voice, "integrated_lufs": level.map(|l| round(l, 1)),
+                    "below_loudest_lu": level.map(|l| round(loudest - l, 1))})
+            }).collect::<Vec<_>>(),
+            "basis": "one pass at 22050 Hz with the default sound source; each voice alone through its strip, buses and the master, so compressors react to it alone; loudness counts the time a voice plays",
+        });
+        Ok(())
     }
     pub(super) fn compare(&mut self, input: CompareInput) -> Result<ToolResponse, ToolResponse> {
         let (_, from) = self.revision(&input.project, Some(&input.from))?;
@@ -379,7 +581,7 @@ const CAPABILITY_SECTIONS: &[(&str, &str)] = &[
     ),
     (
         "voice_instruments",
-        "chip instruments on voices (S-DSP samples, OPN FM): polyphony, rates, controls",
+        "chip instruments on voices (NES and Game Boy channels, S-DSP samples, OPN FM): polyphony, rates, controls",
     ),
     (
         "audio_clips",
@@ -590,7 +792,7 @@ pub(super) fn full_capabilities() -> Value {
                 "assumed_and_reported": ["120 BPM when no tempo is at tick 0", "±2 semitone bend range before RPN 0"],
             },
             "midi_export": {"new_projects": "type 1; endings, controls, onsets; loops use loopStart/loopEnd markers", "imported_projects": "exact original bytes when unchanged; edits retain other event payloads, ticks, tracks and order", "verification": "compare_midi compares every decoded event class and byte identity; source edits are read back before commit"},
-            "edit_operations": ["add_voice", "add_notes", "update_notes", "remove_notes", "shift_notes", "quantize_notes", "duplicate_range", "humanize_notes", "scale_velocities", "ramp_velocities", "legato_notes", "strum_notes", "snap_to_scale", "stretch_notes", "set_control_points", "ramp_control_points", "set_tempo_map", "set_time_signatures", "set_sections", "set_markers", "set_playback", "set_mix", "add_bus", "remove_bus", "set_send", "remove_send", "set_mix_automation", "set_effect_automation", "set_effects", "insert_effect", "remove_effect", "move_effect", "set_effect", "set_instrument", "clear_instrument", "add_clip", "update_clip", "remove_clip"],
+            "edit_operations": ["add_voice", "remove_voice", "add_notes", "update_notes", "remove_notes", "shift_notes", "quantize_notes", "duplicate_range", "humanize_notes", "scale_velocities", "ramp_velocities", "legato_notes", "strum_notes", "snap_to_scale", "stretch_notes", "set_control_points", "ramp_control_points", "set_tempo_map", "set_time_signatures", "set_sections", "set_markers", "set_playback", "set_mix", "add_bus", "remove_bus", "set_send", "remove_send", "set_mix_automation", "set_effect_automation", "set_effects", "insert_effect", "remove_effect", "move_effect", "set_effect", "set_instrument", "clear_instrument", "add_clip", "update_clip", "remove_clip"],
             "mixer": {
                 "data": "revisioned per-voice volume_db/pan/mute/solo/output, buses (volume_db, pan, mute) summing into the master, voice-to-bus sends (gain_db, pre_fader), master_volume_db, and step or linear volume/pan automation for voices, buses and the master (exponential applies to effect parameters on a ratio scale only)",
                 "units": "dB with 0.1 dB resolution, -120.0 to 12.0; pan -100.0 (left) to 100.0 (right) as stereo balance with unity at the center; automation positions in the timebase unit",
@@ -626,11 +828,12 @@ pub(super) fn full_capabilities() -> Value {
                 "data": "at most one per voice in the revision's mixer (mix.instruments); voice data under scope voices and protections, never limited by scope.range",
                 "kinds": {
                     "snes_brr": "saved bank slot or BRR sample plan on the S-DSP voice model; pitch from an explicit root register and note, the plan's recorded root, or a fixed register; explicit ADSR/GAIN registers or the bank's envelope index; VxVOL with velocity ignore or scale_volume; MVOL and envelope counter phase",
-                    "fm": "saved FM bank record or explicit registers on the OPN model with render_fm_patch's chip, clock, pan, LFO and sensitivity context; equal temperament from a4_hz with an optional fixed block; carrier TL velocity policy fixed or scale_carrier_tl"
+                    "fm": "saved FM bank record or explicit registers on the OPN model with render_fm_patch's chip, clock, pan, LFO and sensitivity context; equal temperament from a4_hz with an optional fixed block; carrier TL velocity policy fixed or scale_carrier_tl",
+                    "psg": "one NES (nes_pulse, nes_triangle, nes_noise) or Game Boy (gb_pulse, gb_wave, gb_noise) channel; needs no saved data; volume, release, duty and arpeggio lists stepped 60 times a second, vibrato, noise drums; one note at a time; follows pitch bend, and CC7/CC10/CC11 by default"
                 },
                 "polyphony": "each note takes the lowest-numbered chip voice holding no note; at most 8 S-DSP voices, 6 OPN channels or 3 on YM2203 (max_voices may lower it); exceeding the limit refuses the render with chip_voices_exceeded",
                 "rates": "chips run at their native rate (32000 Hz, or clock / prescaler / slots) and are converted to the render rate by the Kaiser-windowed sinc resampler; a 32000 Hz render of an S-DSP voice is not resampled",
-                "controls": "note on/off, pitch and velocity are applied; program changes, pitch bend and other controllers are counted under not_applied",
+                "controls": "note on/off, pitch and velocity are applied; program changes and other controllers are counted under not_applied, and so is pitch bend except on psg",
                 "channel_controls": "per instrument: ignore (default; CC7/CC10/CC11 under not_applied), level (CC7 x CC11 gain, (value/127)^2 each as the reference synthesizer, from CC7 100 and CC11 127) or level_and_pan (also CC10 equal-power pan, -3 dB per side at 64); steps at the controller's native sample before rate conversion and before the voice's effects and fader",
                 "identity": "banks and plans must exist when the edit is made and are reloaded with identity checks at every render",
                 "midi": "not written to MIDI; program numbers stay as authored and the export report lists the assignments",
@@ -654,19 +857,19 @@ pub(super) fn full_capabilities() -> Value {
             "bundles": "export_project carries the records revisions refer to (clip sources, instrument banks, FM banks, sample plans) in the bundle's references and their bytes in objects/<sha256> (referenced_data=omit leaves the bytes out); import_project verifies every record and object by hash and refuses, naming the reference, when one is neither carried nor retained",
             "loops": "one loop region [loop_start, end); no note may sound across loop_start, and tempo and controller values at the end must equal those at loop_start unless a change is placed at loop_start",
             "profiles": builtin_profiles(),
-            "sound_sources": [{"name": REFERENCE_SOUND_SOURCE, "description": "generated looped square, pulse, triangle and saw waves by General MIDI family; shows structure, not chip timbre"}],
-            "limits": {"events_page": MAX_PAGE, "max_tail_seconds": MAX_TAIL_SECONDS, "new_project_render_voices": 15, "imported_render_channels": 16, "sample_rate": [16000, 192000]},
+            "sound_sources": [{"name": SoundSource::GameInstruments, "description": "default; a spectrum and envelope for each General MIDI program and, for voices with percussion: true and MIDI channel 10, a percussion kit on keys 35-81; generated, not chip timbre"}, {"name": SoundSource::ReferenceWaveforms, "description": "four plain looped waves by General MIDI family, no percussion; every render before 0.2.0"}],
+            "limits": {"events_page": MAX_PAGE, "max_tail_seconds": MAX_TAIL_SECONDS, "new_project_render_voices": "15 melodic and 16 percussion", "imported_render_channels": 16, "sample_rate": [16000, 192000]},
     });
     let more = json!({
             "render_batch": {
-                "spans": ["full (loop_passes)", "excerpt", "section by id", "every section"],
+                "spans": ["full (loop_passes)", "loop (the second pass alone, for a file that repeats)", "excerpt", "section by id", "every section"],
                 "stems": {"voice": "everything one voice contributes", "bus": "each unmuted bus plus direct (voices routed to the master)", "group": "declared groups of voices, each voice in at most one"},
                 "stem_master": {"through_master": "default; bus and master compressors and limiters apply the whole mix's gain to each stem, so stems sum to the mixdown within f32 rounding", "pre_master": "stems end before the master volume and chain and sum to the master input"},
                 "approximate": "a stem sharing an SNES echo with other stems on a bus or the master; sum_check.approximated_by names it",
                 "formats": {"pcm16": "default, as render_preview", "pcm24": "round(clamp(x) x 8388607)", "float32": "unchanged f32 samples, not clamped"},
                 "max_renders_per_call": super::MAX_BATCH_RENDERS,
                 "records": "each output is a render record (region, part, pre_master, format, sha256, played_by) usable by present_review, measure_audio and export_project render_ids, and regenerated by import_project",
-                "regenerate_renders": "restores the audio of records imported with missing_renders without_audio, rendered again from each record and checked against its sha256; no record changes"
+                "regenerate_renders": "restores the audio of records imported with missing_renders without_audio or discarded with discard_render_audio, rendered again from each record and checked against its sha256; no record changes"
             },
             "markers_and_regions": "sections are named regions [start, end) (set_sections) rendered by id with render_batch; markers are named positions with a MIDI meta-event kind (set_markers); both need scope.timeline; export_project writes markers as meta events and, with sections_as_markers, each section id as a marker at its start",
             "sample_conversion": {
@@ -771,7 +974,7 @@ pub(super) fn full_capabilities() -> Value {
                 "variants": {"sega": crate::psg::PsgVariant::Sega.config().to_json(), "sn76489": crate::psg::PsgVariant::Sn76489.config().to_json()},
                 "common_clocks_hz": {"ntsc": crate::psg::NTSC_CLOCK_HZ, "pal": crate::psg::PAL_CLOCK_HZ},
                 "native_rate": "clock / 16, written as the rounded WAV header rate; optional Kaiser-windowed sinc resampling to 8000..192000 Hz",
-                "vgm": "versions 1.00-1.71 retained exactly through load_instrument_source; header, layout, commands, kinds, loop and GD3 through inspect_vgm; render_psg applies 0x50 and 0x4F writes with waits 0x61-0x63, 0x7n and 0x8n, loops by the header loop offset and reports every other command as skipped; VGZ must be decompressed first",
+                "vgm": "versions 1.00-1.71 retained exactly through load_instrument_source; header, layout, commands, kinds, loop and GD3 through inspect_vgm; render_psg applies 0x50 and 0x4F writes with waits 0x61-0x63, 0x7n and 0x8n, loops by the header loop offset and reports every other command as skipped; VGZ files are decompressed for reading",
                 "inputs": "a retained VGM (header clock, feedback, width and flags) or explicit writes/notes with a declared variant and clock",
                 "limits": format!("at most {} s per render and {} explicit writes; dual-chip second PSG, T6W28, XNOR noise and the /2 divider refuse or are reported as not rendered", crate::psg::MAX_RENDER_SECONDS, crate::psg::MAX_EVENTS),
                 "model": crate::psg::model_scope()

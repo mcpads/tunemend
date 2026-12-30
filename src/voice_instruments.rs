@@ -22,6 +22,7 @@ use crate::opn::{
     resolve_pitch,
 };
 use crate::performance::ChannelMessage;
+use crate::psg_instrument::PsgInstrument;
 use crate::snes_dsp::{
     self, ADSR1, ADSR2, AUDITION_DIR, AUDITION_START, DIR, Dsp, DspEnvelope, FLG, GAIN, KOFF, KON,
     MVOLL, MVOLR, NoteRoot, PITCHH, PITCHL, SRCN, StereoVolume, VOLL, VOLR,
@@ -50,6 +51,8 @@ pub enum VoiceInstrument {
     SnesBrr(SnesBrrInstrument),
     /// A static OPN patch played by the FM model at its native rate.
     Fm(FmInstrument),
+    /// One NES or Game Boy channel with frame-by-frame volume, duty and pitch.
+    Psg(PsgInstrument),
 }
 
 /// A saved bank slot (`bank` with `slot`) or a sample plan with a BRR target
@@ -185,6 +188,7 @@ impl VoiceInstrument {
         match self {
             Self::SnesBrr(_) => "snes_brr",
             Self::Fm(_) => "fm",
+            Self::Psg(_) => "psg",
         }
     }
 
@@ -195,6 +199,7 @@ impl VoiceInstrument {
             Self::Fm(i) => {
                 json!({"bank": i.bank, "index": i.index, "explicit_registers": i.registers.is_some()})
             }
+            Self::Psg(i) => json!({"channel": i.channel}),
         }
     }
 }
@@ -226,6 +231,7 @@ pub(crate) fn check_instruments(
         match &assignment.instrument {
             VoiceInstrument::SnesBrr(i) => check_snes(i, &mut at),
             VoiceInstrument::Fm(i) => check_fm(i, &mut at),
+            VoiceInstrument::Psg(i) => i.check(&mut at),
         }
     }
 }
@@ -417,6 +423,7 @@ pub struct FmChip {
 pub enum Chip {
     Snes(Box<SnesChip>),
     Fm(Box<FmChip>),
+    Psg(Box<PsgInstrument>),
 }
 
 /// A voice's instrument, resolved from saved data for one render.
@@ -439,6 +446,10 @@ impl ChipInstrument {
         match &self.chip {
             Chip::Snes(_) => (snes_dsp::SAMPLE_RATE, 1),
             Chip::Fm(fm) => (fm.setup.clock_hz, fm.setup.divider),
+            Chip::Psg(psg) => {
+                let (model, clock) = psg.model();
+                (clock, model.frame_divider())
+            }
         }
     }
 
@@ -446,6 +457,7 @@ impl ChipInstrument {
         match &self.chip {
             Chip::Snes(_) => SNES_VOICES.into(),
             Chip::Fm(fm) => crate::opn::channel_count(fm.setup.chip),
+            Chip::Psg(_) => 1,
         }
     }
 }
@@ -528,6 +540,10 @@ pub fn render_chip(
     // `(native sample, [left, right] gain)` from that sample on.
     let mut gains: Vec<(u64, [f64; 2])> = vec![(0, levels.gains(policy))];
     let mut controls_applied: BTreeMap<String, u64> = BTreeMap::new();
+    // PSG channels follow pitch bend: `(native sample, semitones)`.
+    let bendable = matches!(&instrument.chip, Chip::Psg(psg) if !psg.is_noise());
+    let mut wheel = PitchWheel::default();
+    let mut bends: Vec<(u64, f64)> = Vec::new();
     for &(n, at, message) in &timed {
         match message {
             ChannelMessage::NoteOn { key, velocity } => {
@@ -556,10 +572,19 @@ pub fn render_chip(
                     .entry(controller_name(controller))
                     .or_default() += 1;
             }
+            ChannelMessage::Controller { controller, value }
+                if bendable && wheel.control(controller, value) =>
+            {
+                bends.push((n, wheel.semitones()));
+            }
             ChannelMessage::Controller { controller, .. } => {
                 *not_applied.entry(controller_name(controller)).or_default() += 1;
             }
             ChannelMessage::Program(_) => *not_applied.entry("program".into()).or_default() += 1,
+            ChannelMessage::PitchBend(value) if bendable => {
+                wheel.bend = value;
+                bends.push((n, wheel.semitones()));
+            }
             ChannelMessage::PitchBend(_) => {
                 *not_applied.entry("pitch_bend".into()).or_default() += 1
             }
@@ -598,13 +623,21 @@ pub fn render_chip(
             let note = &notes[i];
             return Err(refuse(
                 Code::ChipVoicesExceeded,
-                format!(
-                    "voice `{voice}` needs more than {} chip voices at {:.6} s (key {}); allow more with max_voices up to {}, or thin the chord",
-                    instrument.max_voices,
-                    seconds_value(note.seconds),
-                    note.key,
-                    instrument.hardware_voices()
-                ),
+                if matches!(instrument.chip, Chip::Psg(_)) {
+                    format!(
+                        "voice `{voice}` plays two notes at once at {:.6} s (key {}), but a sound channel plays one; give each note its own voice, or use arpeggio for the chord",
+                        seconds_value(note.seconds),
+                        note.key
+                    )
+                } else {
+                    format!(
+                        "voice `{voice}` needs more than {} chip voices at {:.6} s (key {}); allow more with max_voices up to {}, or thin the chord",
+                        instrument.max_voices,
+                        seconds_value(note.seconds),
+                        note.key,
+                        instrument.hardware_voices()
+                    )
+                },
             ));
         };
         busy_until[voice] = notes[i].stop;
@@ -620,16 +653,33 @@ pub fn render_chip(
     } else {
         length
     };
-    let (frames, chip_report) =
-        match &instrument.chip {
-            Chip::Snes(chip) => render_snes(chip, &notes, native_length)
-                .map_err(|e| refuse(Code::TargetRefused, e))?,
-            Chip::Fm(chip) => render_fm(chip, &notes, native_length)
-                .map_err(|e| refuse(Code::TargetRefused, e))?,
-        };
+    let fail = |e| refuse(Code::TargetRefused, e);
+    let sides_of = |frames: &[[i16; 2]]| {
+        [0, 1].map(|side| frames.iter().map(|f| f64::from(f[side])).collect())
+    };
+    let (mut sides, chip_report): ([Vec<f64>; 2], Value) = match &instrument.chip {
+        Chip::Snes(chip) => {
+            let (frames, report) = render_snes(chip, &notes, native_length).map_err(fail)?;
+            (sides_of(&frames), report)
+        }
+        Chip::Fm(chip) => {
+            let (frames, report) = render_fm(chip, &notes, native_length).map_err(fail)?;
+            (sides_of(&frames), report)
+        }
+        Chip::Psg(psg) => {
+            let played: Vec<_> = order
+                .iter()
+                .map(|&i| crate::psg_instrument::PsgNote {
+                    key: notes[i].key,
+                    velocity: notes[i].velocity,
+                    start: notes[i].start,
+                    stop: notes[i].stop,
+                })
+                .collect();
+            crate::psg_instrument::render(psg, &played, &bends, native_length).map_err(fail)?
+        }
+    };
     let scale = |v: f64| (v / f64::from(i16::MAX)) as f32;
-    let mut sides: [Vec<f64>; 2] =
-        [0, 1].map(|side| frames.iter().map(|f| f64::from(f[side])).collect());
     if !policy.is_ignore() {
         apply_gains(&mut sides, &gains);
     }
@@ -696,6 +746,44 @@ pub fn render_chip(
         });
     }
     Ok(ChipRender { signal, report })
+}
+
+/// Pitch bend and its range (RPN 0) as a PSG channel hears them.
+struct PitchWheel {
+    bend: i16,
+    range: [u8; 2],
+    rpn: [u8; 2],
+}
+
+impl Default for PitchWheel {
+    fn default() -> Self {
+        use crate::performance::RPN_NULL;
+        Self {
+            bend: 0,
+            range: [2, 0],
+            rpn: [RPN_NULL; 2],
+        }
+    }
+}
+
+impl PitchWheel {
+    /// Takes a controller that selects or sets the bend range.
+    fn control(&mut self, controller: u8, value: u8) -> bool {
+        use crate::performance::{CC_DATA_ENTRY, CC_DATA_ENTRY_LSB, CC_RPN_LSB, CC_RPN_MSB};
+        match controller {
+            CC_RPN_MSB => self.rpn[0] = value,
+            CC_RPN_LSB => self.rpn[1] = value,
+            CC_DATA_ENTRY if self.rpn == [0, 0] => self.range[0] = value,
+            CC_DATA_ENTRY_LSB if self.rpn == [0, 0] => self.range[1] = value,
+            _ => return false,
+        }
+        true
+    }
+
+    fn semitones(&self) -> f64 {
+        let range = f64::from(self.range[0]) + f64::from(self.range[1]) / 100.0;
+        f64::from(self.bend) / 8192.0 * range
+    }
 }
 
 /// The channel volume, pan and expression a chip instrument hears.

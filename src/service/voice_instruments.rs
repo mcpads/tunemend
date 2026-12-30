@@ -108,6 +108,13 @@ impl Service {
                     })),
                 })
             }
+            VoiceInstrument::Psg(i) => Ok(ChipInstrument {
+                assignment: index,
+                max_voices: 1,
+                channel_controls: i.channel_controls,
+                report: json!({"kind": "psg", "settings": i}),
+                chip: Chip::Psg(Box::new(i.clone())),
+            }),
             VoiceInstrument::Fm(i) => {
                 let context = format!("{at}/context");
                 let source = self
@@ -182,6 +189,12 @@ impl Service {
                             "S-DSP release: the envelope falls by 8 per DSP sample from the key-off poll, at most {} samples at 32000 Hz including the wait for the even-sample poll",
                             crate::snes_dsp::RELEASE_BOUND_SAMPLES
                         ),
+                    }),
+                    VoiceInstrument::Psg(i) => Ok(VoiceRelease {
+                        seconds: Rational::new(i.release_frames().into(), 60),
+                        basis:
+                            "the instrument's release list or longest drum, at 60 frames per second"
+                                .into(),
                     }),
                     VoiceInstrument::Fm(_) => match self.chip_instrument(index, assignment, "/mix")
                     {

@@ -588,3 +588,65 @@ fn usage_reports_unused_channels_and_period_wrap_hints() {
     assert_eq!(hint["period_before"], 0x3f0);
     assert_eq!(hint["period"], 0x010);
 }
+
+#[test]
+fn clipped_output_is_counted() {
+    let root = workspace("clip");
+    let mut service = Service::new(&root);
+    // The volume modifier 0x60 multiplies by 8, past full scale.
+    let source = load(
+        &mut service,
+        &root,
+        "loud.vgm",
+        &vgm(
+            Header {
+                sn: SN,
+                volume_modifier: 0x60,
+                ..Default::default()
+            },
+            &sn_body(false),
+            2205,
+        ),
+    );
+    let loud = ok(
+        &mut service,
+        "render_psg",
+        json!({"job_id":"loud","vgm":source,"apply_volume_modifier":true,"destination":"out/loud"}),
+    )
+    .result;
+    let clipped = loud["volume_modifier"]["clipped_samples"].as_u64().unwrap();
+    assert!(clipped > 0);
+    assert_eq!(loud["output"]["clipped_samples"], clipped);
+}
+
+#[test]
+fn memory_blocks_past_65535_keep_their_own_data() {
+    let root = workspace("many-blocks");
+    let mut service = Service::new(&root);
+    let mut body = Vec::new();
+    for i in 0..=0x10000u32 {
+        // Only the last block writes to $D000.
+        let start = if i == 0x10000 { 0xd000 } else { 0xc000 };
+        body.extend(ram_write(start, &[1]));
+    }
+    body.extend(wait(1));
+    body.push(0x66);
+    let header = Header {
+        nes: NES,
+        ..Default::default()
+    };
+    let source = load(&mut service, &root, "blocks.vgm", &vgm(header, &body, 1));
+    ok(
+        &mut service,
+        "render_psg",
+        json!({"job_id":"blocks","vgm":source,"destination":"out/blocks"}),
+    );
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(root.join("out/blocks/render.json")).unwrap())
+            .unwrap();
+    let writes = report["register_writes"].as_array().unwrap();
+    assert_eq!(writes.len(), 0x10001);
+    let last = &writes[0x10000];
+    assert_eq!(last["memory_block"]["start"], "$D000");
+    assert_eq!(last["effect"]["memory_write"]["start"], "$D000");
+}

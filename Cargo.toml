@@ -1,6 +1,6 @@
 [package]
 name = "tunemend"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 publish = false
 license = "MIT"
@@ -8,14 +8,16 @@ description = "MIDI composition and revision tools for AI agents, with listening
 
 [dependencies]
 axum = "0.8"
+miniz_oxide = "0.9"
 num-rational = { version = "0.4", default-features = false, features = ["std"] }
 midly = { version = "0.5.3", default-features = false, features = ["alloc", "std", "strict"] }
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 # Stored records are content-addressed JSON; floats must re-serialize exactly.
 # Dev-dependencies enable this too, so tests alone cannot catch its absence.
 serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_path_to_error = "0.1"
 rmcp = { version = "3", default-features = false, features = ["server", "transport-io"] }
 sha2 = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "net", "sync", "signal"] }
@@ -31,3 +33,9 @@ jsonschema = { version = "0.58", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"
+
+# The tests render audio; unoptimized signal code dominates their run time.
+# Overflow checks and debug assertions stay on.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"

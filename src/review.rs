@@ -142,6 +142,10 @@ pub enum RenderLayout {
     Full { loop_passes: u32 },
     /// The source range `[start, end)` once, in timebase units.
     Excerpt { start: u64, end: u64 },
+    /// The loop region alone, as its second pass sounds: decays from the loop
+    /// end ring over its start and there is no tail, so the file repeats
+    /// without a seam.
+    Loop,
 }
 
 /// The fixed set of renders shown to a person at one time.

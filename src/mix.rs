@@ -1894,9 +1894,13 @@ impl<'a> Mixer<'a> {
             _ => self.values(target, MixParameter::Pan),
         };
         let [left, right] = signal;
+        // Unmoving faders need their decibels converted only once.
+        let still = |values: &Values| matches!(values, Values::Constant(_));
+        let gain = still(&volume).then(|| amplitude(volume.get(0)));
+        let sides = still(&pan).then(|| balance(pan.get(0)));
         for n in 0..self.length.min(left.len()) {
-            let gain = amplitude(volume.get(n));
-            let (l, r) = balance(pan.get(n));
+            let gain = gain.unwrap_or_else(|| amplitude(volume.get(n)));
+            let (l, r) = sides.unwrap_or_else(|| balance(pan.get(n)));
             left[n] = (f64::from(left[n]) * gain * l) as f32;
             right[n] = (f64::from(right[n]) * gain * r) as f32;
         }

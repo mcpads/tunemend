@@ -1063,6 +1063,14 @@ impl Strm {
         if s.blocks == 0 || s.block_bytes == 0 || s.last_block_bytes == 0 {
             return Err(err(h + 0x1C, "blocks", "no blocks, or a block of 0 bytes"));
         }
+        if s.block_samples == 0 || s.samples == 0 {
+            let (o, name) = if s.samples == 0 {
+                (0x14, "samples")
+            } else {
+                (0x24, "block_samples")
+            };
+            return Err(err(h + o, name, "the stream declares no samples"));
+        }
         if s.last_block_bytes > s.block_bytes {
             return Err(err(
                 h + 0x28,
@@ -1270,7 +1278,9 @@ pub struct InfoList {
 pub struct InfoEntry {
     pub offset: usize,
     pub file_id: Option<u16>,
-    pub bytes: Vec<u8>,
+    /// Bytes from `offset`; entries may share or overlap them, so they are
+    /// not copied (see [`Sdat::entry_bytes`]).
+    pub length: usize,
 }
 
 /// The eight INFO/SYMB list kinds in their documented order.
@@ -1296,6 +1306,8 @@ pub struct Sdat {
     pub fat: Vec<FatEntry>,
     pub file_count: Option<u32>,
     pub info: Result<Vec<InfoList>, NdsError>,
+    /// The INFO block, which `info` entries refer to.
+    info_block: Vec<u8>,
     /// Names per list (index aligned with INFO entries), when SYMB exists.
     pub symbols: Option<Result<Vec<Vec<Option<String>>>, NdsError>>,
 }
@@ -1388,6 +1400,7 @@ impl Sdat {
             fat,
             file_count,
             info,
+            info_block: b[blocks[1].0 as usize..(blocks[1].0 + blocks[1].1) as usize].to_vec(),
             symbols,
         })
     }
@@ -1411,6 +1424,11 @@ impl Sdat {
             .get(index)?
             .as_deref()
     }
+    /// The bytes of an INFO entry.
+    pub fn entry_bytes(&self, e: &InfoEntry) -> &[u8] {
+        let start = e.offset - self.blocks[1].0 as usize;
+        &self.info_block[start..start + e.length]
+    }
     /// INFO entries (list, index) that name this FAT file.
     pub fn references(&self, file: usize) -> Vec<(usize, usize)> {
         let Ok(lists) = &self.info else { return vec![] };
@@ -1428,9 +1446,10 @@ impl Sdat {
     pub fn bank_wave_archives(&self, bank: usize) -> Option<[Option<WaveArchiveSlot>; 4]> {
         let lists = self.info.as_ref().ok()?;
         let e = lists.get(2)?.entries.get(bank)?.as_ref()?;
+        let bytes = self.entry_bytes(e);
         let mut out = [None; 4];
         for (slot, item) in out.iter_mut().enumerate() {
-            let wa = u16::from_le_bytes([e.bytes[4 + 2 * slot], e.bytes[5 + 2 * slot]]);
+            let wa = u16::from_le_bytes([bytes[4 + 2 * slot], bytes[5 + 2 * slot]]);
             if wa != 0xFFFF {
                 let file = lists
                     .get(3)
@@ -1443,7 +1462,7 @@ impl Sdat {
         Some(out)
     }
     pub fn info_entry_report(&self, list: usize, index: usize, e: &InfoEntry) -> Value {
-        let b = &e.bytes;
+        let b = self.entry_bytes(e);
         let u16v = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
         let mut out = json!({"list":LISTS[list],"index":index,"offset":e.offset,"name":self.name(list, index),"hex":hex(b)});
         if let Some(f) = e.file_id {
@@ -1538,13 +1557,12 @@ fn parse_info(b: &[u8], at: usize, size: usize) -> Result<Vec<InfoList>, NdsErro
                     format!("{} entry {i} runs past the INFO block", LISTS[l]),
                 ));
             }
-            let bytes = b[o..o + len].to_vec();
             let file_id =
-                matches!(l, 0 | 1 | 2 | 3 | 7).then(|| u16::from_le_bytes([bytes[0], bytes[1]]));
+                matches!(l, 0 | 1 | 2 | 3 | 7).then(|| u16::from_le_bytes([b[o], b[o + 1]]));
             entries.push(Some(InfoEntry {
                 offset: o,
                 file_id,
-                bytes,
+                length: len,
             }));
         }
         lists.push(InfoList {

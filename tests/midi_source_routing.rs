@@ -223,7 +223,7 @@ fn the_same_channel_on_different_ports_plays_on_independent_receivers() {
     let rendered = service.call(
         "render_preview",
         json!({"job_id":"ports","source":loaded.result["source"],
-        "destination":"ports","sample_rate":16000,"layout":{"kind":"full","loop_passes":1}}),
+        "destination":"ports","sample_rate":16000,"sound_source":"reference-waveforms","layout":{"kind":"full","loop_passes":1}}),
     );
     assert_eq!(rendered.status, Status::Ok, "{rendered:?}");
     assert_eq!(

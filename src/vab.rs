@@ -810,9 +810,55 @@ pub fn flag_names(flags: u8) -> Vec<&'static str> {
     names
 }
 
+/// Declared readings for a VAG region that the bank bytes leave open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RegionReading {
+    /// VAG number, 1..=the bank's VAG count.
+    pub vag: usize,
+    /// Repeat address for a region that repeats without a loop-start flag: a
+    /// block boundary (multiple of 16) in bytes from the region's first byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_offset: Option<usize>,
+    /// Decode the reserved shift values 13..15 as 9, as documented for CD-XA
+    /// headers. Without it they refuse.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reserved_shift_as_9: bool,
+}
+
+/// The region bytes a voice plays under a declared reading, and what the
+/// reading changed. The bank keeps its bytes; the copy has the declared loop
+/// start flagged and the reserved shifts replaced.
+pub fn read_region(region: &[u8], reading: &RegionReading) -> Result<(Vec<u8>, Value), String> {
+    let (stream, _) = parse_region(region, 0, reading.loop_offset, reading.reserved_shift_as_9)?;
+    let mut played = region.to_vec();
+    for &block in &stream.reserved_shift_blocks {
+        let header = &mut played[block * BLOCK_BYTES];
+        *header = (*header & 0xF0) | psx_adpcm::RESERVED_SHIFT_AS;
+    }
+    if let (Some(offset), Some(_)) = (reading.loop_offset, stream.loop_start_block()) {
+        played[offset + 1] |= psx_adpcm::LOOP_START;
+    }
+    let report = json!({"vag": reading.vag, "loop_offset": reading.loop_offset,
+        "reserved_shift_as_9": reading.reserved_shift_as_9,
+        "reserved_shift_blocks": stream.reserved_shift_blocks.len(),
+        "loop_address_source": stream.report()["loop_address_source"],
+        "basis": "declared by the caller; the bank bytes are unchanged"});
+    Ok((played, report))
+}
+
 /// Parses a region through its first loop-end block; returns the stream
 /// and the count of bytes after that block.
 pub fn stream_of(region: &[u8], base: usize) -> Result<(Stream, usize), String> {
+    parse_region(region, base, None, false)
+}
+
+fn parse_region(
+    region: &[u8],
+    base: usize,
+    loop_offset: Option<usize>,
+    reserved_shift_as_9: bool,
+) -> Result<(Stream, usize), String> {
     if !region.len().is_multiple_of(BLOCK_BYTES) {
         return Err(format!(
             "the region holds {} bytes, not whole 16-byte blocks",
@@ -831,8 +877,8 @@ pub fn stream_of(region: &[u8], base: usize) -> Result<(Stream, usize), String> 
     let stream = Stream::parse(
         &region[..stream_bytes],
         base,
-        None,
-        false,
+        loop_offset,
+        reserved_shift_as_9,
         (end + 1) * BLOCK_SAMPLES,
     )?;
     Ok((stream, region.len() - stream_bytes))

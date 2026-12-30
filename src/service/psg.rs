@@ -298,13 +298,139 @@ struct ChipPlan {
     /// NES DMC memory blocks referred to by `Target::MemoryBlock` writes, with
     /// the VGM command index each came from.
     memory: Vec<MemoryBlock>,
-    memory_sources: Vec<usize>,
-    /// Report entry per write, before its effect is known.
-    entries: Vec<Value>,
+    memory_sources: std::collections::HashMap<usize, u32>,
+    /// Where each write came from, in the order of `writes`.
+    origins: Vec<Origin>,
     /// Native frames start..end.
     start: u64,
     end: u64,
     chip: Value,
+}
+
+/// Where one write came from. The report row is built from this and the write
+/// only when it is written out, since a stream can hold millions of writes.
+#[derive(Clone, Copy)]
+enum Origin {
+    /// Position in the explicit or note write list.
+    Listed(usize),
+    Vgm {
+        command: usize,
+        offset: usize,
+        pass: u32,
+        at_sample: u64,
+    },
+}
+
+impl Origin {
+    /// Loop pass and command or list position: the order of report rows.
+    fn order(self) -> (u32, usize) {
+        match self {
+            Origin::Listed(index) => (0, index),
+            Origin::Vgm { command, pass, .. } => (pass, command),
+        }
+    }
+}
+
+/// The applied writes of every rendered chip in stream order, as report rows.
+struct WriteRows<'a> {
+    chips: &'a [ChipPlan],
+    effects: &'a [crate::psg::Effects],
+    /// (chip, write) positions.
+    order: Vec<(usize, usize)>,
+}
+
+impl<'a> WriteRows<'a> {
+    fn new(chips: &'a [ChipPlan], effects: &'a [crate::psg::Effects]) -> Self {
+        let mut order: Vec<(usize, usize)> = chips
+            .iter()
+            .enumerate()
+            .flat_map(|(c, chip)| (0..chip.origins.len()).map(move |w| (c, w)))
+            .collect();
+        order.sort_by_key(|&(c, w)| chips[c].origins[w].order());
+        Self {
+            chips,
+            effects,
+            order,
+        }
+    }
+    fn row(&self, &(c, w): &(usize, usize)) -> Value {
+        let chip = &self.chips[c];
+        let write = chip.writes[w];
+        let per = u64::from(chip.model.ticks_per_frame());
+        let mut entry =
+            json!({"native_sample":write.tick / per,"data":format!("0x{:02x}", write.data)});
+        match chip.origins[w] {
+            Origin::Listed(index) => entry["index"] = json!(index),
+            Origin::Vgm {
+                command,
+                offset,
+                pass,
+                at_sample,
+            } => {
+                entry["command_index"] = json!(command);
+                entry["offset"] = json!(offset);
+                entry["pass"] = json!(pass);
+                entry["at_sample"] = json!(at_sample);
+                if self.chips.len() > 1 || chip.id != "sn76489" {
+                    entry["chip"] = json!(chip.id);
+                }
+            }
+        }
+        match write.target {
+            Target::Psg => entry["port"] = json!(port_name(PsgPort::Psg)),
+            Target::Stereo => entry["port"] = json!(port_name(PsgPort::Stereo)),
+            Target::Register(r) => entry["register"] = json!(r),
+            Target::StereoMask => entry["port"] = json!("stereo_mask"),
+            Target::Memory(address) => {
+                entry["port"] = json!("memory");
+                entry["address"] = json!(address);
+            }
+            Target::MemoryBlock(b) => {
+                entry["port"] = json!("dmc_memory");
+                let block = &chip.memory[b as usize];
+                entry["memory_block"] =
+                    json!({"start":format!("${:04X}", block.start),"bytes":block.data.len()});
+                if let Some(object) = entry.as_object_mut() {
+                    object.remove("data");
+                }
+            }
+        }
+        if per > 1 {
+            entry["tick"] = json!(write.tick);
+        }
+        entry["effect"] = self.effects[c].get(w).unwrap_or(Value::Null);
+        entry
+    }
+}
+
+impl Serialize for WriteRows<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.order.iter().map(|at| self.row(at)))
+    }
+}
+
+/// render.json: the report with its long lists written row by row.
+struct FullReport<'a> {
+    /// Holds a null at each list's place.
+    report: &'a Value,
+    writes: &'a WriteRows<'a>,
+    skipped: &'a [(usize, usize, u32)],
+}
+
+impl Serialize for FullReport<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let fields = self.report.as_object().expect("object");
+        let mut map = serializer.serialize_map(Some(fields.len()))?;
+        for (key, value) in fields {
+            match key.as_str() {
+                "register_writes" => map.serialize_entry(key, self.writes)?,
+                "skipped_commands" => map.serialize_entry(key, self.skipped)?,
+                _ => map.serialize_entry(key, value)?,
+            }
+        }
+        map.end()
+    }
 }
 
 impl ChipPlan {
@@ -317,6 +443,8 @@ impl ChipPlan {
 struct Plan {
     chips: Vec<ChipPlan>,
     report: Value,
+    /// VGM commands that were not applied: command index, offset, pass.
+    skipped: Vec<(usize, usize, u32)>,
     /// VGM tail: seconds requested and the range end in VGM samples.
     tail: Option<(f64, u64)>,
     /// VGM header volume modifier gain, when applied.
@@ -394,8 +522,14 @@ impl Decoders {
 }
 
 impl Service {
+    /// A retained VGM, decompressed when it is a VGZ file.
+    pub(super) fn vgm_bytes(&mut self, source: &str, at: &str) -> Result<Vec<u8>, ToolResponse> {
+        let bytes = self.sound_source_bytes(source)?;
+        crate::vgm::decompressed(bytes).map_err(|e| located(at, e))
+    }
+
     pub(super) fn inspect_vgm(&mut self, input: InspectVgmInput) -> Handled {
-        let bytes = self.sound_source_bytes(&input.source)?;
+        let bytes = self.vgm_bytes(&input.source, "/source")?;
         let vgm = Vgm::parse(&bytes).map_err(|e| located("/source", e))?;
         let source = json!(input.source);
         match input.view {
@@ -502,7 +636,7 @@ impl Service {
                 "a VGM supplies DMC memory through its 0xC2 data blocks; omit dmc_memory",
             ));
         }
-        let bytes = self.sound_source_bytes(id)?;
+        let bytes = self.vgm_bytes(id, "/vgm")?;
         let vgm = Vgm::parse(&bytes).map_err(|e| located("/vgm", e))?;
         let wanted = |family: ChipFamily| {
             input
@@ -525,11 +659,11 @@ impl Service {
                 model: ChipModel::Sn(config),
                 clock: sn_clock,
                 writes: Vec::new(),
-                entries: Vec::new(),
+                origins: Vec::new(),
                 start: 0,
                 end: 0,
                 memory: Vec::new(),
-                memory_sources: Vec::new(),
+                memory_sources: Default::default(),
                 chip: json!({"clock_hz":sn_clock,"config":config.to_json(),"authority":"VGM header","flags_authority":authority,"psg_header":vgm.psg_header()}),
             });
         }
@@ -552,11 +686,11 @@ impl Service {
                         model,
                         clock,
                         writes: Vec::new(),
-                        entries: Vec::new(),
+                        origins: Vec::new(),
                         start: 0,
                         end: 0,
                         memory: Vec::new(),
-                        memory_sources: Vec::new(),
+                        memory_sources: Default::default(),
                         chip: json!({"family":"ay8910","instance":id,"clock_hz":clock,"config":model.config_json(),"authority":"VGM header","ay8910_header":header}),
                     });
                 }
@@ -580,11 +714,11 @@ impl Service {
                         model,
                         clock,
                         writes: Vec::new(),
-                        entries: Vec::new(),
+                        origins: Vec::new(),
                         start: 0,
                         end: 0,
                         memory: Vec::new(),
-                        memory_sources: Vec::new(),
+                        memory_sources: Default::default(),
                         chip: json!({"family":"gb_dmg","instance":id,"clock_hz":clock,"config":model.config_json(),"authority":"VGM header","gameboy_dmg_header":header}),
                     });
                 }
@@ -610,11 +744,11 @@ impl Service {
                         model,
                         clock,
                         writes: Vec::new(),
-                        entries: Vec::new(),
+                        origins: Vec::new(),
                         start: 0,
                         end: 0,
                         memory: Vec::new(),
-                        memory_sources: Vec::new(),
+                        memory_sources: Default::default(),
                         chip: json!({"family":"nes_apu","instance":id,"clock_hz":clock,"config":model.config_json(),"authority":"VGM header","nes_apu_header":header}),
                     });
                 }
@@ -638,11 +772,11 @@ impl Service {
                         model,
                         clock,
                         writes: Vec::new(),
-                        entries: Vec::new(),
+                        origins: Vec::new(),
                         start: 0,
                         end: 0,
                         memory: Vec::new(),
-                        memory_sources: Vec::new(),
+                        memory_sources: Default::default(),
                         chip: json!({"family":"huc6280","instance":id,"clock_hz":clock,"config":model.config_json(),"authority":"VGM header","huc6280_header":header}),
                     });
                 }
@@ -666,11 +800,11 @@ impl Service {
                         model,
                         clock,
                         writes: Vec::new(),
-                        entries: Vec::new(),
+                        origins: Vec::new(),
                         start: 0,
                         end: 0,
                         memory: Vec::new(),
-                        memory_sources: Vec::new(),
+                        memory_sources: Default::default(),
                         chip: json!({"family":"wonderswan","instance":id,"clock_hz":clock,"config":model.config_json(),"authority":"VGM header","wonderswan_header":header}),
                     });
                 }
@@ -793,7 +927,7 @@ impl Service {
         let multi = chips.len() > 1;
         let mut skipped: std::collections::BTreeMap<String, (usize, usize, String)> =
             Default::default();
-        let mut skipped_commands = Vec::new();
+        let mut skipped_commands: Vec<(usize, usize, u32)> = Vec::new();
         let mut beyond = 0usize;
         for pass in 1..=passes {
             let (first, base) = match pass {
@@ -952,10 +1086,9 @@ impl Service {
                             beyond += 1;
                             continue;
                         }
-                        let mut block_report = None;
                         if let Target::MemoryBlock(_) = target {
-                            let block = match chip.memory_sources.iter().position(|&c| c == index) {
-                                Some(b) => b,
+                            let block = match chip.memory_sources.get(&index) {
+                                Some(&b) => b,
                                 None => {
                                     let (_, _, payload) = vgm.data_block(index).expect("checked");
                                     let data = &bytes[payload];
@@ -963,48 +1096,20 @@ impl Service {
                                         start: u16::from_le_bytes([data[0], data[1]]),
                                         data: data[2..].to_vec(),
                                     });
-                                    chip.memory_sources.push(index);
-                                    chip.memory.len() - 1
+                                    let block = chip.memory.len() as u32 - 1;
+                                    chip.memory_sources.insert(index, block);
+                                    block
                                 }
                             };
-                            target = Target::MemoryBlock(block as u16);
-                            let block = &chip.memory[block];
-                            block_report = Some(
-                                json!({"start":format!("${:04X}", block.start),"bytes":block.data.len()}),
-                            );
+                            target = Target::MemoryBlock(block);
                         }
                         chip.writes.push(ChipWrite { tick, target, data });
-                        let mut entry = json!({"command_index":index,"offset":command.offset,"pass":pass,"at_sample":at,
-                            "native_sample":tick / per,"data":format!("0x{data:02x}")});
-                        if let Some(block) = block_report {
-                            entry["memory_block"] = block;
-                            if let Some(object) = entry.as_object_mut() {
-                                object.remove("data");
-                            }
-                        }
-                        match target {
-                            Target::Psg | Target::Stereo => {
-                                entry["port"] = json!(if target == Target::Psg {
-                                    "psg"
-                                } else {
-                                    "stereo"
-                                })
-                            }
-                            Target::Register(r) => entry["register"] = json!(r),
-                            Target::StereoMask => entry["port"] = json!("stereo_mask"),
-                            Target::MemoryBlock(_) => entry["port"] = json!("dmc_memory"),
-                            Target::Memory(address) => {
-                                entry["port"] = json!("memory");
-                                entry["address"] = json!(address);
-                            }
-                        }
-                        if per > 1 {
-                            entry["tick"] = json!(tick);
-                        }
-                        if multi || chip.id != "sn76489" {
-                            entry["chip"] = json!(chip.id);
-                        }
-                        chip.entries.push(entry);
+                        chip.origins.push(Origin::Vgm {
+                            command: index,
+                            offset: command.offset,
+                            pass,
+                            at_sample: at,
+                        });
                     }
                     Err(_) if at >= range.end_sample => {}
                     Err(_) if matches!(command.kind, Kind::Wait | Kind::End | Kind::NoOp) => {}
@@ -1015,7 +1120,7 @@ impl Service {
                             reason,
                         ));
                         row.0 += 1;
-                        skipped_commands.push(json!([index, command.offset, pass]));
+                        skipped_commands.push((index, command.offset, pass));
                     }
                 }
             }
@@ -1058,7 +1163,7 @@ impl Service {
             "timing":timing,
             "header_consistency":{"header_total_samples":header_total,"counted_total_samples":total,"consistent":u64::from(header_total)==total,
                 "loop":vgm.loop_json(),"warnings":vgm.warnings},
-            "skipped":skipped,"skipped_commands":skipped_commands,"skipped_command_columns":["command_index","offset","pass"],
+            "skipped":skipped,"skipped_commands":null,"skipped_command_columns":["command_index","offset","pass"],
             "writes_after_range":beyond,
             "not_applied":not_applied
         });
@@ -1094,6 +1199,7 @@ impl Service {
         Ok(Plan {
             chips,
             report,
+            skipped: skipped_commands,
             tail: tail.map(|(seconds, _)| (seconds, range.end_sample)),
             gain,
             span: Some((range.start_sample, range.end_sample)),
@@ -1238,7 +1344,7 @@ impl Service {
                     let first: Vec<ChipWrite> = (0..memory.len())
                         .map(|i| ChipWrite {
                             tick: 0,
-                            target: Target::MemoryBlock(i as u16),
+                            target: Target::MemoryBlock(i as u32),
                             data: 0,
                         })
                         .collect();
@@ -1331,35 +1437,7 @@ impl Service {
                 format!("the render would exceed {MAX_RENDER_SECONDS} s"),
             ));
         }
-        let entries = writes
-            .iter()
-            .enumerate()
-            .map(|(i, w)| {
-                let mut entry = json!({"index":i,"native_sample":w.tick / per,"data":format!("0x{:02x}",w.data)});
-                match w.target {
-                    Target::Psg => entry["port"] = json!(port_name(PsgPort::Psg)),
-                    Target::Stereo => entry["port"] = json!(port_name(PsgPort::Stereo)),
-                    Target::Register(r) => entry["register"] = json!(r),
-                    Target::StereoMask => entry["port"] = json!("stereo_mask"),
-                    Target::Memory(address) => {
-                        entry["port"] = json!("memory");
-                        entry["address"] = json!(address);
-                    }
-                    Target::MemoryBlock(b) => {
-                        entry["port"] = json!("dmc_memory");
-                        let block = &memory[usize::from(b)];
-                        entry["memory_block"] = json!({"start":format!("${:04X}", block.start),"bytes":block.data.len()});
-                        if let Some(object) = entry.as_object_mut() {
-                            object.remove("data");
-                        }
-                    }
-                }
-                if per > 1 {
-                    entry["tick"] = json!(w.tick);
-                }
-                entry
-            })
-            .collect();
+        let origins = (0..writes.len()).map(Origin::Listed).collect();
         let mut timing = json!({"start_native":0,"end_native":end,"tail_seconds":tail,
             "tail_authority":if input.tail_seconds.is_some() {"declared"} else {"default 0.5"}});
         match model {
@@ -1385,14 +1463,15 @@ impl Service {
                 model,
                 clock: chip.clock_hz,
                 writes,
-                entries,
+                origins,
                 start: 0,
                 end,
                 memory,
-                memory_sources: Vec::new(),
+                memory_sources: Default::default(),
                 chip: Value::Null,
             }],
             report,
+            skipped: Vec::new(),
             tail: None,
             gain: None,
             span: None,
@@ -1441,7 +1520,6 @@ impl Service {
         let mut names = json!({"report":"render.json"});
         let native_wanted =
             input.output_sample_rate.is_none() || input.include_native_wav == Some(true);
-        let mut all_writes: Vec<(u64, u64, Value)> = Vec::new();
         let mut summaries = Vec::new();
         let mut mixed_sources = Vec::new();
         let mut chip_reports = Vec::new();
@@ -1536,6 +1614,7 @@ impl Service {
         if let Some(gain) = plan.gain {
             let mut clipped = 0u64;
             for rendered in &mut renders {
+                let before = clipped;
                 for frame in &mut rendered.frames {
                     for v in frame.iter_mut() {
                         let scaled = (f64::from(*v) * gain).round();
@@ -1551,27 +1630,19 @@ impl Service {
                     .map(|f| i32::from(f[0]).abs().max(i32::from(f[1]).abs()))
                     .max()
                     .unwrap_or(0);
+                rendered.clipped += clipped - before;
             }
             report["volume_modifier"]["clipped_samples"] = json!(clipped);
         }
-        for (chip, rendered) in chips.into_iter().zip(renders) {
+        let mut effects = Vec::with_capacity(chips.len());
+        for (chip, rendered) in chips.iter().zip(renders) {
             let (rate, header_rate) = chip.native_rate();
             seconds = seconds.max(rendered.frames.len() as f64 / rate);
-            let applied = chip.entries.len();
-            for (mut entry, effect) in chip.entries.into_iter().zip(rendered.effects) {
-                entry["effect"] = effect;
-                let order = (
-                    entry["pass"].as_u64().unwrap_or(0),
-                    entry["command_index"]
-                        .as_u64()
-                        .or(entry["index"].as_u64())
-                        .unwrap_or(0),
-                );
-                all_writes.push((order.0, order.1, entry));
-            }
+            let applied = rendered.effects.len();
+            effects.push(rendered.effects);
             let divider = chip.model.frame_divider();
             let mut timing = json!({"native_rate_exact":format!("{}/{divider}", chip.clock),"native_rate_hz":rate,"wav_header_rate_hz":header_rate});
-            let output = json!({"frames":rendered.frames.len(),"channels":2,"peak":rendered.peak,"clipped_samples":0,
+            let output = json!({"frames":rendered.frames.len(),"channels":2,"peak":rendered.peak,"clipped_samples":rendered.clipped,
                 "final_state":rendered.final_state});
             summaries.push(format!("{} {} write(s)", applied, chip.model.label()));
             if single {
@@ -1636,7 +1707,7 @@ impl Service {
                     None => resample_exact(&rendered.frames, chip.clock, divider, target),
                 };
                 mixed_sources.push(exact);
-                let mut entry = chip.chip;
+                let mut entry = chip.chip.clone();
                 entry["id"] = json!(chip.id);
                 entry["timing"] = timing;
                 entry["writes_applied"] = json!(applied);
@@ -1673,24 +1744,33 @@ impl Service {
                     .map(|(_, _, e)| e)
                     .collect::<Vec<_>>()
             );
-            report["writes_applied"] = json!(all_writes.len());
+            report["writes_applied"] = json!(effects.iter().map(|e| e.len()).sum::<usize>());
         }
-        all_writes.sort_by_key(|(pass, index, _)| (*pass, *index));
-        let register_writes: Vec<Value> = all_writes.into_iter().map(|(_, _, e)| e).collect();
+        let register_writes = WriteRows::new(&chips, &effects);
+        let applied = register_writes.order.len();
+        let listed: Vec<Value> = register_writes
+            .order
+            .iter()
+            .take(RESPONSE_WRITES)
+            .map(|at| register_writes.row(at))
+            .collect();
         report["files"] = names;
         let mut full = report.clone();
-        full["register_writes"] = json!(register_writes);
+        full["register_writes"] = Value::Null;
         files.push((
             "render.json".to_owned(),
-            serde_json::to_vec_pretty(&full).expect("serializes"),
+            serde_json::to_vec_pretty(&FullReport {
+                report: &full,
+                writes: &register_writes,
+                skipped: &plan.skipped,
+            })
+            .expect("serializes"),
         ));
         let mut response = self.export_sound_files(&input.job_id, &input.destination, files)?;
         response.summary = if sn_single {
             format!(
                 "rendered {} PSG write(s) over {:.3} s with the Tunemend SN76489-family model at {} Hz",
-                register_writes.len(),
-                seconds,
-                report["timing"]["native_rate_hz"]
+                applied, seconds, report["timing"]["native_rate_hz"]
             )
         } else {
             format!(
@@ -1721,13 +1801,11 @@ impl Service {
         if let Some(object) = report.as_object_mut() {
             object.remove("skipped_commands");
         }
-        report["register_writes"] =
-            json!(&register_writes[..register_writes.len().min(RESPONSE_WRITES)]);
         report["register_writes_note"] = json!(format!(
-            "first {} of {} applied writes; render.json lists every write and every skipped command",
-            register_writes.len().min(RESPONSE_WRITES),
-            register_writes.len()
+            "first {} of {applied} applied writes; render.json lists every write and every skipped command",
+            listed.len()
         ));
+        report["register_writes"] = json!(listed);
         report["readback_checked"] = json!(true);
         report["hardware_audio"] = json!(false);
         response.result = report;
@@ -1944,8 +2022,13 @@ fn register_writes(
                 }
                 (seconds * f64::from(clock_hz) / f64::from(divider)).round() as u64
             }
-            (None, Some(sample), None) => sample * per,
-            (None, None, Some(tick)) => tick,
+            (None, Some(sample), None) => {
+                crate::psg::check_tick(clock_hz, divider, sample.saturating_mul(per))
+                    .map_err(|m| at(&m))?
+            }
+            (None, None, Some(tick)) => {
+                crate::psg::check_tick(clock_hz, divider, tick).map_err(|m| at(&m))?
+            }
             _ => {
                 return Err(at(
                     "give exactly one of at_seconds, at_native_sample or at_tick",
@@ -1962,4 +2045,72 @@ fn register_writes(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_streamed_report_equals_the_whole_report() {
+        let writes = vec![
+            ChipWrite {
+                tick: 0,
+                target: Target::Psg,
+                data: 0x8e,
+            },
+            ChipWrite {
+                tick: 5,
+                target: Target::Stereo,
+                data: 0xff,
+            },
+        ];
+        let origin = |command, pass| Origin::Vgm {
+            command,
+            offset: 256 + command,
+            pass,
+            at_sample: 7,
+        };
+        let config = PsgVariant::Sega.config();
+        let chips = vec![ChipPlan {
+            id: "sn76489",
+            model: ChipModel::Sn(config),
+            clock: 3_579_545,
+            writes,
+            origins: vec![origin(4, 2), origin(3, 1)],
+            start: 0,
+            end: 10,
+            memory: Vec::new(),
+            memory_sources: Default::default(),
+            chip: Value::Null,
+        }];
+        let mut effects = crate::psg::Effects::default();
+        effects.push(&json!({"register":"tone 0"}));
+        effects.push(&json!({"stereo":255}));
+        let effects = [effects];
+        let rows = WriteRows::new(&chips, &effects);
+        let whole = json!({
+            "a_first": {"nested": [1, 2.5]},
+            "register_writes": [
+                {"command_index":3,"offset":259,"pass":1,"at_sample":7,"native_sample":5,
+                    "data":"0xff","port":port_name(PsgPort::Stereo),"effect":{"stereo":255}},
+                {"command_index":4,"offset":260,"pass":2,"at_sample":7,"native_sample":0,
+                    "data":"0x8e","port":port_name(PsgPort::Psg),"effect":{"register":"tone 0"}},
+            ],
+            "skipped_commands": [[9, 300, 1], [10, 303, 1]],
+            "z_last": null,
+        });
+        let mut report = whole.clone();
+        report["register_writes"] = Value::Null;
+        report["skipped_commands"] = Value::Null;
+        let streamed = FullReport {
+            report: &report,
+            writes: &rows,
+            skipped: &[(9, 300, 1), (10, 303, 1)],
+        };
+        assert_eq!(
+            serde_json::to_string_pretty(&streamed).unwrap(),
+            serde_json::to_string_pretty(&whole).unwrap()
+        );
+    }
 }

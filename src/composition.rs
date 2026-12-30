@@ -105,6 +105,11 @@ pub struct Voice {
     /// Free description of the musical role, such as `melody` or `bass`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// Plays the percussion kit: each pitch is a General MIDI percussion key
+    /// (36 kick, 38 snare, 42 closed and 46 open hi-hat, 49 crash), and MIDI
+    /// export uses channel 10. Omit for a melodic voice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub percussion: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -169,6 +174,18 @@ impl ControlKind {
         match self {
             Self::PitchBend => (-8192, 8191),
             _ => (0, 127),
+        }
+    }
+
+    /// The value in effect before a lane's first point, as every render and
+    /// General MIDI playback starts.
+    pub fn initial_value(self) -> i32 {
+        match self {
+            Self::Volume => 100,
+            Self::Pan => 64,
+            Self::Expression => 127,
+            Self::PitchBendRange => 2,
+            Self::Program | Self::Modulation | Self::Reverb | Self::Chorus | Self::PitchBend => 0,
         }
     }
 }

@@ -202,6 +202,10 @@ pub fn check_project_bundle(bundle: &ProjectBundle) -> Vec<Diagnostic> {
     );
     for (i, render) in bundle.renders.iter().enumerate() {
         let mut report = report.nested(format!("renders/{i}"));
+        check_file_id(&render.id, &mut report);
+        if let Some(hash) = &render.sha256 {
+            check_hash(hash, &mut report);
+        }
         render_lengths.insert(
             render.id.as_str(),
             (render.length_samples, render.revision.as_str()),
@@ -411,6 +415,11 @@ fn check_source_reviews(bundle: &ProjectBundle, reviews: &SourceReviews, report:
         .map(|r| (r.id.as_str(), r.length_samples))
         .collect();
     for (i, render) in reviews.renders.iter().enumerate() {
+        {
+            let mut report = report.nested(format!("renders/{i}"));
+            check_file_id(&render.id, &mut report);
+            check_hash(&render.sha256, &mut report);
+        }
         if render.source != reviews.source {
             report.push(
                 Code::UnknownReference,
@@ -684,6 +693,14 @@ fn check_render(
             );
             false
         }
+        RenderLayout::Loop if composition.playback.loop_start.is_none() => {
+            report.push(
+                Code::InvalidRenderLayout,
+                "layout",
+                "only a composition with a loop has a loop region",
+            );
+            false
+        }
         RenderLayout::Excerpt { start, end } if start >= end || end > composition.playback.end => {
             report.push(
                 Code::InvalidRenderLayout,
@@ -695,9 +712,14 @@ fn check_render(
         _ => true,
     };
     if revision_valid && layout_valid && render.sample_rate > 0 {
-        let needed = (content_seconds(timebase, composition, &render.layout)
-            * i128::from(render.sample_rate))
-        .ceil();
+        let needed =
+            content_seconds(timebase, composition, &render.layout) * i128::from(render.sample_rate);
+        // A loop lies between two rounded positions, so its file may be a
+        // fraction of a sample shorter than the exact length.
+        let needed = match render.layout {
+            RenderLayout::Loop => needed.floor(),
+            _ => needed.ceil(),
+        };
         if Rational::from_integer(i128::from(render.length_samples)) < needed {
             report.push(
                 Code::RenderTooShort,
@@ -705,6 +727,32 @@ fn check_render(
                 format!("the layout needs at least {needed} samples of content"),
             );
         }
+    }
+}
+
+/// Render IDs name WAV files, here and in deliveries.
+fn check_file_id(id: &str, report: &mut Report) {
+    let plain = id.len() <= 100
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !plain {
+        report.push(
+            Code::InvalidRange,
+            "id",
+            "a render ID names a file: use at most 100 letters, digits, `-`, `_` and `.`, not starting with `.`",
+        );
+    }
+}
+
+fn check_hash(hash: &str, report: &mut Report) {
+    if !crate::store::is_sha256(hash) {
+        report.push(
+            Code::InvalidRange,
+            "sha256",
+            "a SHA-256 is 64 lowercase hexadecimal digits",
+        );
     }
 }
 

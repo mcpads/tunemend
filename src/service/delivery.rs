@@ -150,10 +150,11 @@ impl Service {
         }
         let id = format!(
             "conversion-{}",
-            self.store_ref()?
-                .reader()
-                .document_count(&input.project, "conversion")?
-                + 1
+            self.store_ref()?.reader().next_document_number(
+                &input.project,
+                "conversion",
+                "conversion-"
+            )?
         );
         let project = input.project.clone();
         commit(response, move |writer| {
@@ -163,11 +164,13 @@ impl Service {
     pub(super) fn export_project(&mut self, input: ExportProjectInput) -> Handled {
         let (info, settings) = self.project(&input.project)?;
         let (_, revision) = self.revision(&input.project, input.revision.as_deref())?;
-        let destination = self.workspace.join(&input.destination);
-        if destination.exists()
-            && std::fs::read_dir(&destination)
-                .map(|mut d| d.next().is_some())
-                .unwrap_or(true)
+        let destination = std::path::absolute(self.workspace.join(&input.destination))
+            .map_err(|e| ToolResponse::error(e.to_string()))?;
+        if destination.is_symlink()
+            || destination.exists()
+                && std::fs::read_dir(&destination)
+                    .map(|mut d| d.next().is_some())
+                    .unwrap_or(true)
         {
             return done(ToolResponse::refused(
                 Code::DuplicateId,
@@ -194,7 +197,13 @@ impl Service {
         let reader = store.reader();
         let id = format!(
             "midi-{}",
-            reader.document_count(&input.project, "midi_export")? + 1
+            reader
+                .next_document_number(&input.project, "midi_export", "midi-")?
+                .max(reader.next_document_number(
+                    &input.project,
+                    publication::PREPARED,
+                    "midi-"
+                )?)
         );
         let plan = MidiExport {
             id: id.clone(),
@@ -348,11 +357,13 @@ impl Service {
                 },
             );
             if absent.len() > 1 {
-                response.diagnostics[0].message.push_str(&format!(
-                    ". Also without audio: {}; regenerate them too or leave them out with render_audio listed, presented or none",
-                    absent[1..].join(", ")
-                ));
+                response.diagnostics[0]
+                    .message
+                    .push_str(&format!(". Also without audio: {}", absent[1..].join(", ")));
             }
+            response.diagnostics[0].message.push_str(
+                "; or deliver without them: render_audio presented, none, or listed with render_ids",
+            );
             return done(response);
         }
         if input.render_records == RenderRecords::Delivered {
@@ -390,17 +401,11 @@ impl Service {
         } else {
             Vec::new()
         };
-        let staging = destination.with_file_name(format!(
-            ".{}.partial-{}",
-            destination
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("export"),
-            std::process::id()
-        ));
+        let export = publication::StagedExport::create(&input.project, id, destination)?;
+        let staging = &export.staging;
+        let destination = &export.destination;
         let write_all = || -> std::io::Result<Vec<(String, PathBuf, Vec<u8>)>> {
-            let _ = std::fs::remove_dir_all(&staging);
-            std::fs::create_dir_all(staging.join("renders"))?;
+            std::fs::create_dir(staging.join("renders"))?;
             let mut files = vec![
                 (
                     "midi".to_owned(),
@@ -414,11 +419,15 @@ impl Service {
                 ),
             ];
             for record in &included {
-                let bytes = std::fs::read(store.object_path(&record.object))?;
+                let bytes = record
+                    .audio(store)
+                    .map_err(|e| std::io::Error::other(e.0))?;
                 files.push(("wav".into(), render_file(&record.render.id), bytes));
             }
             for render in bundle.source_reviews.iter().flat_map(|r| &r.renders) {
-                let bytes = std::fs::read(store.object_path(&render.sha256))?;
+                let bytes = store
+                    .read_object(&render.sha256)
+                    .map_err(|e| std::io::Error::other(e.0))?;
                 let path = super::source_review::source_render_file(&render.id);
                 files.push(("source_wav".into(), path, bytes));
             }
@@ -466,17 +475,10 @@ impl Service {
                 }
                 std::fs::write(path, bytes)?;
             }
-            if let Some(parent) = destination.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            if destination.exists() {
-                std::fs::remove_dir(&destination)?;
-            }
-            std::fs::rename(&staging, &destination)?;
             Ok(files)
         };
         let files = write_all().map_err(|e| {
-            let _ = std::fs::remove_dir_all(&staging);
+            let _ = std::fs::remove_dir_all(staging);
             ToolResponse::error(format!("export failed: {e}"))
         })?;
         let mut response = ToolResponse::ok(
@@ -491,6 +493,13 @@ impl Service {
                 RenderRecords::Delivered => "render_records delivered: the omitted renders' records are not in the bundle, so it imports without regeneration",
             })}),
         );
+        if revision.id != info.head_revision {
+            response.result["head_revision"] = json!(info.head_revision);
+            response.result["head_revision_note"] = json!(format!(
+                "the MIDI is of {}, but the bundle opens at its head {}; set_head first if work should continue from {0}",
+                revision.id, info.head_revision
+            ));
+        }
         if let Some(reviews) = &bundle.source_reviews {
             response.result["source_reviews"] = super::source_review::delivered_summary(reviews);
         }
@@ -519,10 +528,7 @@ impl Service {
                 sha256: sha256_hex(&bytes),
             });
         }
-        let project = input.project;
-        commit(response, move |writer| {
-            writer.insert_document(&project, "midi_export", &id, &plan)
-        })
+        Ok((response, Some(Pending::Publish(export))))
     }
 }
 
@@ -590,7 +596,11 @@ pub(super) fn default_assignments(
     let mut free = (0..16u8).filter(|c| *c != PERCUSSION_CHANNEL && !taken.contains(c));
     for voice in &composition.voices {
         if !assignments.iter().any(|a| a.voice == voice.id)
-            && let Some(channel) = free.next()
+            && let Some(channel) = if voice.percussion {
+                Some(PERCUSSION_CHANNEL)
+            } else {
+                free.next()
+            }
         {
             assignments.push(VoiceAssignment {
                 voice: voice.id.clone(),
@@ -630,9 +640,9 @@ fn file_name_part(text: &str) -> String {
 /// (section id) or `full`, `full-<n>-passes` or `excerpt-<start>-<end>`, and
 /// the part is `voice-<id>`, `bus-<id>`, `group-<id>` or `direct`. A
 /// voice-filtered render adds `-only-<voices>`, a pre-master stem
-/// `-pre-master` and a cut tail `-tail-cut`. Renders that would share a path
-/// add `-<revision>`, and
-/// `-<revision>-<render id>` when the same revision still shares it.
+/// `-pre-master` and a cut tail `-tail-cut`. Renders of more than one
+/// revision add `-<revision>`, and renders that would still share a path add
+/// `-<render id>` as well.
 fn named_copies(renders: &[&RenderRecord]) -> Vec<(PathBuf, String)> {
     use crate::review::RenderPart;
     let named: Vec<(String, String, String)> = renders
@@ -644,6 +654,7 @@ fn named_copies(renders: &[&RenderRecord]) -> Vec<(PathBuf, String)> {
                 (None, RenderLayout::Full { loop_passes: 1 }) => "full".to_owned(),
                 (None, RenderLayout::Full { loop_passes }) => format!("full-{loop_passes}-passes"),
                 (None, RenderLayout::Excerpt { start, end }) => format!("excerpt-{start}-{end}"),
+                (None, RenderLayout::Loop) => "loop".to_owned(),
             };
             let mut suffix = String::new();
             if let Some(voices) = &render.voices {
@@ -677,17 +688,21 @@ fn named_copies(renders: &[&RenderRecord]) -> Vec<(PathBuf, String)> {
             (base, render.revision.clone(), render.id.clone())
         })
         .collect();
+    // Versions side by side are told apart by name, not by the report alone.
+    let several = named.iter().any(|(_, revision, _)| *revision != named[0].1);
     named
         .iter()
         .map(|(base, revision, id)| {
             let shared = |same_revision: bool| {
                 named
                     .iter()
-                    .filter(|(other, r, _)| other == base && (!same_revision || r == revision))
+                    .filter(|(other, r, _)| {
+                        other.eq_ignore_ascii_case(base) && (!same_revision || r == revision)
+                    })
                     .count()
                     > 1
             };
-            let name = match (shared(false), shared(true)) {
+            let name = match (several || shared(false), shared(true)) {
                 (false, _) => format!("{base}.wav"),
                 (true, false) => format!("{base}-{}.wav", file_name_part(revision)),
                 (true, true) => format!(
@@ -741,7 +756,7 @@ pub(super) fn export_report(
         not_in_midi.push("effect parameter automation (equalizer, dynamics, delay, reverb and SNES-style echo settings that move over time) is render-time processing like the chains themselves; MIDI has no equivalent, so the lanes are kept in the project bundle only".into());
     }
     if !composition.mix.instruments.is_empty() {
-        not_in_midi.push("chip instruments assigned to voices (S-DSP BRR samples, OPN FM patches) play those voices in render_preview only; MIDI cannot carry them, so the file keeps the authored notes and program numbers and the project bundle keeps the assignments".into());
+        not_in_midi.push("chip instruments assigned to voices (NES and Game Boy channels, S-DSP BRR samples, OPN FM patches) play those voices in render_preview only; MIDI cannot carry them, so the file keeps the authored notes and program numbers and the project bundle keeps the assignments".into());
     }
     if !composition.mix.clips.is_empty() {
         not_in_midi.push("audio clips (ranges of retained WAV sources placed on voices) play in render_preview only; MIDI cannot carry audio, so the project bundle keeps the clip records and objects/ carries their source files".into());

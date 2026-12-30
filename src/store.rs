@@ -6,6 +6,7 @@
 //! row that refers to them is committed.
 
 use std::fs::{File, TryLockError};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -69,7 +70,39 @@ pub struct Store {
 /// Layout of the tables and the records in them, kept in SQLite's
 /// `user_version`. Raise it when earlier builds would misread or damage newer
 /// work. Stores made up to 0.1.0 carry 0 and have the layout of version 1.
-const STORE_VERSION: i64 = 1;
+/// Version 2 may hold long records compressed; a store takes it with the
+/// first such record, so until then earlier builds can still open it.
+const STORE_VERSION: i64 = 2;
+const UNCOMPRESSED_VERSION: i64 = 1;
+
+/// Records at least this long are stored compressed.
+const COMPRESSED_FROM: usize = 4096;
+
+/// A record's JSON text as a column holds it: text, or zlib data as a blob.
+struct Body(String);
+
+impl rusqlite::types::FromSql for Body {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        use rusqlite::types::{FromSqlError, ValueRef};
+        let other = |e: String| FromSqlError::Other(e.into());
+        match value {
+            ValueRef::Blob(data) => {
+                let text = miniz_oxide::inflate::decompress_to_vec_zlib(data)
+                    .map_err(|e| other(format!("a stored record is damaged: {e}")))?;
+                String::from_utf8(text)
+                    .map(Body)
+                    .map_err(|e| other(e.to_string()))
+            }
+            _ => value.as_str().map(|text| Body(text.to_owned())),
+        }
+    }
+}
+
+impl Body {
+    fn parse<T: DeserializeOwned>(&self) -> StoreResult<T> {
+        Ok(serde_json::from_str(&self.0)?)
+    }
+}
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS projects (
@@ -101,10 +134,33 @@ CREATE TABLE IF NOT EXISTS jobs (
 ";
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex_digest(&Sha256::digest(bytes))
+}
+
+/// Recovery can be checking a very long WAV, or a replacement of unknown size.
+pub(crate) fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(hex_digest(&digest.finalize()));
+        }
+        digest.update(&buffer[..read]);
+    }
+}
+
+fn hex_digest(digest: &[u8]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether `text` is a SHA-256 as this store writes it: 64 lowercase hex digits.
+pub fn is_sha256(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 impl Store {
@@ -149,8 +205,8 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         connection.execute_batch(SCHEMA)?;
-        if version < STORE_VERSION {
-            connection.pragma_update(None, "user_version", STORE_VERSION)?;
+        if version < UNCOMPRESSED_VERSION {
+            connection.pragma_update(None, "user_version", UNCOMPRESSED_VERSION)?;
         }
         Ok(Self {
             connection,
@@ -186,21 +242,35 @@ impl Store {
         }
     }
 
+    /// Where an object is kept. Text that is not a SHA-256 names no object, so
+    /// its path never exists and never leaves the objects folder.
     pub fn object_path(&self, hash: &str) -> PathBuf {
-        self.directory.join("objects").join(hash)
+        let name = if is_sha256(hash) {
+            hash
+        } else {
+            "no-such-object"
+        };
+        self.directory.join("objects").join(name)
     }
 
-    /// Writes `bytes` under their hash unless already present and returns the hash.
+    /// The bytes of an object, checked against its hash.
+    pub fn read_object(&self, hash: &str) -> StoreResult<Vec<u8>> {
+        let bytes = std::fs::read(self.object_path(hash))
+            .map_err(|e| StoreError(format!("stored object {hash} is unavailable: {e}")))?;
+        if sha256_hex(&bytes) != hash {
+            return Err(StoreError(format!(
+                "stored object {hash} is damaged: its bytes no longer match their hash"
+            )));
+        }
+        Ok(bytes)
+    }
+
+    /// Writes `bytes` under their hash and returns the hash. An intact object
+    /// is left alone; a damaged one is replaced.
     pub fn put_object(&self, bytes: &[u8]) -> StoreResult<String> {
         let hash = sha256_hex(bytes);
         let path = self.object_path(&hash);
-        if path.is_file() {
-            if std::fs::read(&path)? != bytes {
-                return Err(StoreError(format!(
-                    "stored object {hash} differs from its content hash; source was not accepted"
-                )));
-            }
-        } else {
+        if !std::fs::read(&path).is_ok_and(|stored| stored == bytes) {
             let temporary = self
                 .directory
                 .join("objects")
@@ -218,6 +288,29 @@ impl Store {
 
     pub fn job(&self, job_id: &str) -> StoreResult<Option<JobRecord>> {
         job_in(&self.connection, job_id)
+    }
+
+    /// Visits every stored document: project, collection, ID and JSON text.
+    pub fn each_document(&self, mut visit: impl FnMut(&str, &str, &str, &str)) -> StoreResult<()> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT project, collection, id, body FROM documents")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let text = |i| row.get::<_, String>(i);
+            visit(&text(0)?, &text(1)?, &text(2)?, &row.get::<_, Body>(3)?.0);
+        }
+        Ok(())
+    }
+
+    /// Deletes an object and returns its size; absent objects free nothing.
+    pub fn remove_object(&self, hash: &str) -> StoreResult<u64> {
+        let path = self.object_path(hash);
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            return Ok(0);
+        };
+        std::fs::remove_file(&path)?;
+        Ok(metadata.len())
     }
 
     /// Runs `write` in one immediate transaction; nothing is kept if it fails.
@@ -248,7 +341,7 @@ fn job_in(connection: &Connection, job_id: &str) -> StoreResult<Option<JobRecord
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
+                    row.get::<_, Body>(2)?,
                 ))
             },
         )
@@ -257,7 +350,7 @@ fn job_in(connection: &Connection, job_id: &str) -> StoreResult<Option<JobRecord
         Ok(JobRecord {
             tool,
             request_hash,
-            response: serde_json::from_str(&response)?,
+            response: response.parse()?,
         })
     })
     .transpose()
@@ -310,16 +403,16 @@ impl $owner {
         let body = self
             .connection()
             .query_row("SELECT body FROM revisions WHERE project = ?1 AND id = ?2", params![project, id], |row| {
-                row.get::<_, String>(0)
+                row.get::<_, Body>(0)
             })
             .optional()?;
-        body.map(|body| Ok(serde_json::from_str(&body)?)).transpose()
+        body.map(|body| body.parse()).transpose()
     }
 
     pub fn revisions(&self, project: &str) -> StoreResult<Vec<Revision>> {
         let mut statement = self.connection().prepare("SELECT body FROM revisions WHERE project = ?1 ORDER BY seq")?;
-        let bodies = statement.query_map(params![project], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        bodies.iter().map(|b| Ok(serde_json::from_str(b)?)).collect()
+        let bodies = statement.query_map(params![project], |row| row.get::<_, Body>(0))?.collect::<Result<Vec<_>, _>>()?;
+        bodies.iter().map(Body::parse).collect()
     }
 
     pub fn revision_count(&self, project: &str) -> StoreResult<u64> {
@@ -328,16 +421,25 @@ impl $owner {
         Ok(count as u64)
     }
 
+    /// Number for the next `r<N>` revision: one past the highest in use, which
+    /// is the count plus one while the IDs are contiguous.
+    pub fn next_revision_number(&self, project: &str) -> StoreResult<u64> {
+        let mut statement = self.connection().prepare("SELECT id FROM revisions WHERE project = ?1")?;
+        let ids = statement.query_map(params![project], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        let highest = ids.iter().filter_map(|id| id.strip_prefix('r')?.parse::<u64>().ok()).max().unwrap_or(0);
+        Ok(highest.max(ids.len() as u64).saturating_add(1))
+    }
+
     pub fn document<T: DeserializeOwned>(&self, project: &str, collection: &str, id: &str) -> StoreResult<Option<T>> {
         let body = self
             .connection()
             .query_row(
                 "SELECT body FROM documents WHERE project = ?1 AND collection = ?2 AND id = ?3",
                 params![project, collection, id],
-                |row| row.get::<_, String>(0),
+                |row| row.get::<_, Body>(0),
             )
             .optional()?;
-        body.map(|body| Ok(serde_json::from_str(&body)?)).transpose()
+        body.map(|body| body.parse()).transpose()
     }
 
     pub fn documents<T: DeserializeOwned>(&self, project: &str, collection: &str) -> StoreResult<Vec<T>> {
@@ -345,18 +447,22 @@ impl $owner {
             .connection()
             .prepare("SELECT body FROM documents WHERE project = ?1 AND collection = ?2 ORDER BY seq")?;
         let bodies = statement
-            .query_map(params![project, collection], |row| row.get::<_, String>(0))?
+            .query_map(params![project, collection], |row| row.get::<_, Body>(0))?
             .collect::<Result<Vec<_>, _>>()?;
-        bodies.iter().map(|b| Ok(serde_json::from_str(b)?)).collect()
+        bodies.iter().map(Body::parse).collect()
     }
 
-    pub fn document_count(&self, project: &str, collection: &str) -> StoreResult<u64> {
-        let count: i64 = self.connection().query_row(
-            "SELECT COUNT(*) FROM documents WHERE project = ?1 AND collection = ?2",
-            params![project, collection],
-            |row| row.get(0),
-        )?;
-        Ok(count as u64)
+    /// One past the highest `<prefix><n>` ID of a collection; records without
+    /// such an ID count too, so the number never repeats.
+    pub fn next_document_number(&self, project: &str, collection: &str, prefix: &str) -> StoreResult<u64> {
+        let mut statement = self
+            .connection()
+            .prepare("SELECT id FROM documents WHERE project = ?1 AND collection = ?2")?;
+        let ids = statement
+            .query_map(params![project, collection], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let highest = ids.iter().filter_map(|id| id.strip_prefix(prefix)?.parse::<u64>().ok()).max().unwrap_or(0);
+        Ok(highest.max(ids.len() as u64).saturating_add(1))
     }
 }
     )*};
@@ -377,6 +483,19 @@ impl Writer<'_> {
 reads!(Reader<'_>, Writer<'_>);
 
 impl Writer<'_> {
+    /// The column value that keeps `text`: itself, or compressed when long.
+    fn body(&self, text: String) -> StoreResult<rusqlite::types::Value> {
+        if text.len() < COMPRESSED_FROM {
+            return Ok(text.into());
+        }
+        let connection = self.connection();
+        let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < STORE_VERSION {
+            connection.pragma_update(None, "user_version", STORE_VERSION)?;
+        }
+        Ok(miniz_oxide::deflate::compress_to_vec_zlib(text.as_bytes(), 6).into())
+    }
+
     pub fn record_job(
         &self,
         job_id: &str,
@@ -386,7 +505,32 @@ impl Writer<'_> {
     ) -> StoreResult<()> {
         self.connection().execute(
             "INSERT INTO jobs (job_id, tool, request_hash, response) VALUES (?1, ?2, ?3, ?4)",
-            params![job_id, tool, request_hash, response.to_string()],
+            params![job_id, tool, request_hash, self.body(response.to_string())?],
+        )?;
+        Ok(())
+    }
+
+    /// Only a matching preparation may be replaced by its completed result.
+    pub(crate) fn finish_job(
+        &self,
+        job_id: &str,
+        tool: &str,
+        preparation: &Value,
+        response: &Value,
+    ) -> StoreResult<()> {
+        let matches = self.job(job_id)?.is_some_and(|job| {
+            job.tool == tool
+                && job.response["status"] == "error"
+                && job.response.get("result") == Some(preparation)
+        });
+        if !matches {
+            return Err(StoreError(format!(
+                "the preparation of job `{job_id}` changed"
+            )));
+        }
+        self.connection().execute(
+            "UPDATE jobs SET response = ?2 WHERE job_id = ?1",
+            params![job_id, self.body(response.to_string())?],
         )?;
         Ok(())
     }
@@ -430,7 +574,12 @@ impl Writer<'_> {
         let seq = self.revision_count(project)? as i64 + 1;
         self.connection().execute(
             "INSERT INTO revisions (project, id, seq, body) VALUES (?1, ?2, ?3, ?4)",
-            params![project, revision.id, seq, serde_json::to_string(revision)?],
+            params![
+                project,
+                revision.id,
+                seq,
+                self.body(serde_json::to_string(revision)?)?
+            ],
         )?;
         Ok(())
     }
@@ -467,7 +616,13 @@ impl Writer<'_> {
         self.connection().execute(
             "INSERT INTO documents (project, collection, id, seq, body) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (project, collection, id) DO UPDATE SET body = excluded.body",
-            params![project, collection, id, seq, serde_json::to_string(body)?],
+            params![
+                project,
+                collection,
+                id,
+                seq,
+                self.body(serde_json::to_string(body)?)?
+            ],
         )?;
         Ok(())
     }
@@ -523,11 +678,59 @@ mod tests {
         // A store without a version, as 0.1.0 made it, opens and gains one.
         set(0);
         drop(Store::open(&space, false).unwrap());
-        assert_eq!(read(), STORE_VERSION);
+        assert_eq!(read(), UNCOMPRESSED_VERSION);
         set(STORE_VERSION + 1);
         let refused = Store::open(&space, true);
         assert!(refused.is_err_and(|e| e.0.contains("newer Tunemend")));
         assert_eq!(read(), STORE_VERSION + 1);
+        let _ = std::fs::remove_dir_all(&space);
+    }
+
+    #[test]
+    fn long_records_are_compressed_beside_older_plain_ones() {
+        let space = workspace("compressed");
+        let mut store = Store::open(&space, true).unwrap();
+        let long = "a phrase that repeats, ".repeat(1000);
+        // As builds before version 2 stored it.
+        store
+            .connection
+            .execute(
+                "INSERT INTO documents VALUES ('p', 'c', 'old', 1, ?1)",
+                params![serde_json::to_string(&long).unwrap()],
+            )
+            .unwrap();
+        let version = |store: &Store| -> i64 {
+            store
+                .connection
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap()
+        };
+        store
+            .write(|w| w.insert_document("p", "c", "short", &"x"))
+            .unwrap();
+        assert_eq!(version(&store), UNCOMPRESSED_VERSION);
+        let failed: StoreResult<()> = store.write(|w| {
+            w.insert_document("p", "c", "new", &long)?;
+            Err(StoreError("stop".into()))
+        });
+        assert!(failed.is_err());
+        assert_eq!(version(&store), UNCOMPRESSED_VERSION);
+        store
+            .write(|w| w.insert_document("p", "c", "new", &long))
+            .unwrap();
+        assert_eq!(version(&store), STORE_VERSION);
+        let size: i64 = store
+            .connection
+            .query_row(
+                "SELECT length(body) FROM documents WHERE id = 'new'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(size < 1000, "{size}");
+        let all: Vec<String> = store.reader().documents("p", "c").unwrap();
+        assert_eq!(all, [long.clone(), "x".into(), long]);
+        drop(store);
         let _ = std::fs::remove_dir_all(&space);
     }
 

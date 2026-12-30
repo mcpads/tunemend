@@ -226,7 +226,7 @@ fn check_effect_grid(composition: &Composition, timing: MidiTiming, report: &mut
             report.push(
                 Code::EffectTimeNotRepresentable,
                 "timing",
-                format!("{what} at {microseconds} µs is {ticks} ticks; quantize it explicitly or choose finer timing"),
+                format!("{what} at {microseconds} µs is {ticks} ticks; quantize it, or give finer timing: {{\"ppq\": 1000, \"microseconds_per_quarter\": 1000}} writes every microsecond"),
             );
         }
     }

@@ -201,6 +201,14 @@ pub fn stream_source_samples(from: u32, to: u32, count: usize) -> usize {
 /// exactly computed, normalized phases (fractions `j / 4096`), so long renders
 /// at rates such as an OPN clock / 144 stay fast and deterministic.
 pub fn stream_values(channels: &[&[f64]], from: u32, to: u32, count: usize) -> Vec<Vec<f64>> {
+    // A centred chip voice has two equal sides; convert them once.
+    if let [first, rest @ ..] = channels
+        && !rest.is_empty()
+        && rest.iter().all(|c| c == first)
+    {
+        let out = stream_values(&[first], from, to, count);
+        return vec![out[0].clone(); channels.len()];
+    }
     let mut kernel = Kernel::new(from, to);
     let mut out = vec![Vec::with_capacity(count); channels.len()];
     if !kernel.table.is_empty() {
@@ -241,7 +249,12 @@ pub fn stream_values(channels: &[&[f64]], from: u32, to: u32, count: usize) -> V
         for (tap, (a, b)) in taps.iter_mut().zip(low.iter().zip(high)) {
             *tap = a + (b - a) * t;
         }
+        let inside = usize::try_from(base + 1 - kernel.reach).ok();
         for (pcm, out) in channels.iter().zip(&mut out) {
+            if let Some(near) = inside.and_then(|start| pcm.get(start..start + width)) {
+                out.push(taps.iter().zip(near).map(|(w, s)| w * s).sum());
+                continue;
+            }
             let value: f64 = taps
                 .iter()
                 .zip(1 - kernel.reach..)

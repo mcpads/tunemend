@@ -580,6 +580,7 @@ pub(crate) fn layout_placements(
                 })
                 .collect()
         }
+        RenderLayout::Loop => unreachable!("a loop is rendered as two passes"),
     }
 }
 

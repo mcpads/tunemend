@@ -109,6 +109,11 @@ pub fn content_seconds(
             seconds_at(timebase, composition, whole(end))
                 - seconds_at(timebase, composition, whole(start))
         }
+        RenderLayout::Loop => {
+            let start = composition.playback.loop_start.unwrap_or(0);
+            seconds_at(timebase, composition, whole(composition.playback.end))
+                - seconds_at(timebase, composition, whole(start))
+        }
     }
 }
 
@@ -129,6 +134,10 @@ pub fn locate_in_render(
         (RenderLayout::Excerpt { start, .. }, _) => (
             seconds_at(timebase, composition, whole(start)) + render_seconds,
             None,
+        ),
+        (RenderLayout::Loop, start) => (
+            seconds_at(timebase, composition, whole(start.unwrap_or(0))) + render_seconds,
+            Some(2),
         ),
         (RenderLayout::Full { .. }, None) => (render_seconds, None),
         (RenderLayout::Full { .. }, Some(loop_start)) => {

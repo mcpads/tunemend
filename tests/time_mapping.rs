@@ -122,7 +122,7 @@ fn an_edit_that_breaks_the_composition_returns_no_result() {
     assert!(
         diagnostics
             .iter()
-            .any(|d| d.code == Code::NoteCrossesLoopStart && d.location == "/result/notes/1"),
+            .any(|d| d.code == Code::NoteCrossesLoopStart && d.location == "/operations/0/notes/0"),
         "{diagnostics:#?}"
     );
 }

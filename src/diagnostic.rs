@@ -39,6 +39,7 @@ pub enum DiagnosticCode {
     RenderTooShort,
     MarkOutsideRender,
     EmptyDeliveredFeedback,
+    DraftChanged,
     InvalidExportTiming,
     UnassignedVoice,
     SharedChannelControl,

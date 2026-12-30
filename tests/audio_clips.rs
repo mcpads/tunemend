@@ -774,10 +774,7 @@ fn bundles_carry_clip_sources_and_instrument_data_into_a_fresh_workspace() {
     assert_eq!(r.status, Status::Ok, "{r:#?}");
     let first = render(&mut s, "p", "one", json!({"voices":null}));
     let second = render(&mut s, "p", "two", json!({"voices":["fx"]}));
-    assert_eq!(
-        first.result["render"]["sound_source"],
-        "reference-waveforms"
-    );
+    assert_eq!(first.result["render"]["sound_source"], "game-instruments");
     let kinds: Vec<&str> = first.result["render"]["played_by"]
         .as_array()
         .unwrap()

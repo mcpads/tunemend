@@ -235,7 +235,7 @@ fn mcp_discovery_and_schema_refusals_support_recovery() {
             json!({"project":"probe", "request":{"base_revision":"r1", "operations":[]}}),
             "/request/job_id",
         ),
-        ("get_capabilities", json!({"section":"mixer"}), ""),
+        ("get_capabilities", json!({"section":"mixer"}), "/section"),
     ] {
         let answer = mcp.request("tools/call", json!({"name":name, "arguments":args}));
         assert_eq!(answer["result"]["isError"], true, "{answer}");

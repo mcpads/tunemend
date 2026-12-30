@@ -84,7 +84,7 @@ impl Service {
         self.check_changed_instruments(&base.composition.mix, &result.mix)?;
         let clips = self.check_changed_clips(info.timebase, &base.composition, &result)?;
         let store = self.store_ref()?;
-        let id = format!("r{}", store.reader().revision_count(&input.project)? + 1);
+        let id = format!("r{}", store.reader().next_revision_number(&input.project)?);
         let difference = compare_compositions(&base.composition, &result, None, None);
         let advisories = polyphony_advisories(&base.composition, &result);
         let revision = Revision {

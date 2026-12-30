@@ -26,15 +26,21 @@ With no musical edit, verify `compare_midi` reports `byte_identical: true`. With
 
 Choose performance edits for a musical reason: dynamics for a phrase, strumming for a chord, timing variation for a particular feel. Record a seed when using `humanize_notes`. Timing changes can introduce overlaps in a single-line part; inspect advisories and re-check its intended polyphony.
 
+A level change for a few bars needs a point where it starts and one that restores the value where it ends. With `scope.range`, the restoring point may sit exactly on the range's end; beside a protected range, put it one tick before the protection starts. Drop a part from an arrangement with `remove_voice`, which takes its notes, lanes and mixer data; removing only its notes leaves an empty voice that profiles still count. A project imported from MIDI keeps its source voices, so there remove the notes.
+
 No note may cross `loop_start`; tempo and controller state must return to the loop's starting values or have an explicit change at the start. Keep automation points before playback end.
 
-A timebase cannot change after project creation. Effect positions use integer microseconds; a 60 Hz frame is fractional in that unit. Choose representable timing and inspect export diagnostics.
+A timebase cannot change after project creation. Effect positions use integer microseconds; a 60 Hz frame is fractional in that unit. Choose representable timing, or export with `timing: {"ppq": 1000, "microseconds_per_quarter": 1000}`, which writes every microsecond.
 
 ## Choose what carries the sound
 
 For MIDI delivery, use MIDI volume, pan and expression lanes for changes that must survive another player. Project mixer settings, effects, chip instruments and audio clips live in the bundle and rendered audio, not in MIDI.
 
-In the reference synthesizer, note velocity, volume (CC7) and expression (CC11) each scale amplitude by (value/127)², which is 40·log10(value/127) dB; the three factors multiply. To change a part's level by g dB, multiply its CC7 values (or CC11 values or velocities) by 10^(g/40) and round. Some examples:
+Voices without a chip instrument play the built-in `game-instruments`: one sound per General MIDI program, so give every melodic voice a `program` lane (without one it is a piano). Choose programs by role and register, then listen to or measure the balance. For drums, create the voice with `percussion: true` and use General MIDI percussion keys as pitches: 36 kick, 38 snare, 42 closed and 46 open hi-hat, 41–50 toms, 49 crash, 51 ride. Separate voices for kick, snare and hats can each have their own mixer strip. MIDI export puts all of them on channel 10, so level them with the mixer or velocity; a CC7 lane on only one of them is refused at export. These sounds are generated approximations, not a console's chip.
+
+To compare with a render made before 0.2.0, pass `sound_source: "reference-waveforms"`; a render record names what it used.
+
+In the reference synthesizer, note velocity, volume (CC7) and expression (CC11) each scale amplitude by (value/127)², which is 40·log10(value/127) dB; the three factors multiply. To change a part's level by g dB, multiply its CC7 values (or CC11 values or velocities) by 10^(g/40) and round. This does not hold for `psg` instruments, where velocity scales amplitude directly: multiply velocities by 10^(g/20). Some examples:
 
 - "20% quieter" as amplitude ×0.8 (−1.94 dB): multiply by √0.8 ≈ 0.894; 100 becomes 89 (−2.0 dB) and 70 becomes 63 (−1.8 dB).
 - −6 dB: multiply by 0.708; 100 becomes 71.
@@ -50,9 +56,11 @@ Audio clips retain their source WAVs in the bundle. For neutral float32 delivery
 
 ## Chip instruments
 
+For a NES or Game Boy sound, bind `{"kind": "psg", "channel": "nes_pulse"}` and its relatives with `set_instrument`; no bank is needed. Write one voice per channel (NES: two pulses, triangle, noise; Game Boy: two pulses, wave, noise), one note at a time. Shape notes with `volume`, `release` and `duty` lists at 60 values a second, imply chords with `arpeggio`, and use a noise channel with `drums: true` for a General MIDI percussion part. These follow volume, pan and pitch-bend lanes by default; a `pitch_bend` lane needs a `pitch_bend_range` lane first. `check_project` reports notes beyond one console's channels, overlaps within a voice, notes too high to tune and mixes no console has.
+
 Audition a retained BRR sample or FM patch alone before binding it with `set_instrument`. Declare pitch mapping, envelope or FM context, velocity behavior and level; program numbers do not infer a chip instrument. See [instrument banks](instrument-banks.md) and [FM banks](fm-banks.md) for source and audition procedures.
 
-Choose one path for volume/expression/pan: apply MIDI lanes through `channel_controls`, or reproduce them in the mixer. Applying both doubles the change. Read the render's applied controls and `not_applied` report; chip instruments do not reproduce pitch bend or driver programs.
+Choose one path for volume/expression/pan: apply MIDI lanes through `channel_controls`, or reproduce them in the mixer. Applying both doubles the change. Read the render's applied controls and `not_applied` report; sampled and FM instruments do not reproduce pitch bend, and none reproduces driver programs.
 
 Each instrument voice has its own chip instance. A successful render therefore does not prove the entire arrangement fits one physical chip. Check the total budget against the consumer's profile; `snes-dsp-voices` counts release tails and can reserve voices for effects, but only for voices with a chip instrument: without one, each note counts only until it ends, and the report's `unchecked` says so, so releases overlapping the next attacks (for example notes ending exactly at the loop return) are not checked. Read `peak_simultaneous_notes` (count, first position and notes) even when the check passes, to see how close the arrangement is to the budget. The abstract `test-four-channel` profile is only a test fixture.
 

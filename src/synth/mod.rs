@@ -159,6 +159,7 @@ pub struct Synthesizer {
     chorus: Chorus,
     reverb_send: Vec<f32>,
     chorus_send: Vec<f32>,
+    cut_notes: std::collections::BTreeSet<u64>,
 }
 
 impl Synthesizer {
@@ -181,6 +182,7 @@ impl Synthesizer {
             chorus: Chorus::new(rate),
             reverb_send: vec![0.0; BLOCK],
             chorus_send: vec![0.0; BLOCK],
+            cut_notes: Default::default(),
         };
         for channel in 0..16 {
             synthesizer.select_preset(channel);
@@ -191,6 +193,12 @@ impl Synthesizer {
     /// Voices currently sounding.
     pub fn active_voices(&self) -> usize {
         self.voices.len()
+    }
+
+    /// Voices removed before their key was released because more than
+    /// [`MAX_VOICES`] sounded.
+    pub fn cut_notes(&self) -> u64 {
+        self.cut_notes.len() as u64
     }
 
     /// Preset lookup: the channel's bank and program; then bank 0 (melodic)
@@ -269,7 +277,10 @@ impl Synthesizer {
             .or_else(|| self.voices.iter().enumerate().min_by_key(|(_, v)| v.note))
             .map(|(i, _)| i);
         if let Some(i) = victim {
-            self.voices.remove(i);
+            let removed = self.voices.remove(i);
+            if !removed.released {
+                self.cut_notes.insert(removed.note);
+            }
         }
     }
 

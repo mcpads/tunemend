@@ -60,6 +60,7 @@ pub(super) fn needs(revisions: &[Revision]) -> Vec<Need> {
                         );
                     }
                 }
+                VoiceInstrument::Psg(_) => {}
                 VoiceInstrument::Fm(f) => {
                     if let Some(bank) = &f.bank {
                         push(
@@ -200,13 +201,7 @@ impl Service {
             })?;
             let store = self.store_ref()?;
             for name in names {
-                let bytes = std::fs::read(store.object_path(&name))
-                    .map_err(|e| ToolResponse::error(format!("object {name}: {e}")))?;
-                if sha256_hex(&bytes) != name {
-                    return Err(ToolResponse::error(format!(
-                        "object {name} identity mismatch"
-                    )));
-                }
+                let bytes = store.read_object(&name)?;
                 objects.insert(name, bytes);
             }
             records.push(ReferencedRecord {
@@ -252,10 +247,9 @@ impl Service {
                     }
                     Err(_) => {
                         let retained = have_store
-                            && self.store_ref().is_ok_and(|store| {
-                                std::fs::read(store.object_path(&name))
-                                    .is_ok_and(|b| sha256_hex(&b) == name)
-                            });
+                            && self
+                                .store_ref()
+                                .is_ok_and(|store| store.read_object(&name).is_ok());
                         if !retained {
                             return Err(ToolResponse::refused(
                                 Code::UnknownReference,

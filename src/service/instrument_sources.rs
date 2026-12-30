@@ -50,9 +50,8 @@ impl Service {
             )
         })?;
         let store = self.store_ref()?;
-        let bytes = std::fs::read(store.object_path(&record.source))
-            .map_err(|e| ToolResponse::error(e.to_string()))?;
-        if record.source != id || sha256_hex(&bytes) != id || bytes.len() != record.bytes {
+        let bytes = store.read_object(&record.source)?;
+        if record.source != id || bytes.len() != record.bytes {
             return Err(ToolResponse::error("sound source identity mismatch"));
         }
         Ok(bytes)
@@ -254,7 +253,7 @@ fn format_hints(bytes: &[u8]) -> Vec<Value> {
         vec![hint]
     } else if bytes.starts_with(&[0x1f, 0x8b]) {
         vec![
-            json!({"format":"gzip","note":"a VGZ file must be decompressed to .vgm before inspect_vgm"}),
+            json!({"format":"gzip","note":"inspect_vgm, render_psg and transform_vgm read a VGZ file directly"}),
         ]
     } else {
         // A container may hold both VAB banks and sequences.

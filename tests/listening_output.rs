@@ -139,7 +139,7 @@ fn source_gain_gives_headroom_without_changing_requests_that_omit_it() {
     let plain = ok(
         &mut service,
         "render_preview",
-        json!({"job_id":"plain","source":source,"destination":"plain","sample_rate":16000,"layout":full,"keep_for_review":true}),
+        json!({"job_id":"plain","source":source,"destination":"plain","sound_source":"reference-waveforms","sample_rate":16000,"layout":full,"keep_for_review":true}),
     );
     let report = &plain["render"];
     assert_eq!(report["sound_source"], "reference-waveforms");
@@ -165,7 +165,7 @@ fn source_gain_gives_headroom_without_changing_requests_that_omit_it() {
     let gained = ok(
         &mut service,
         "render_preview",
-        json!({"job_id":"gained","source":source,"destination":"gained","sample_rate":16000,"layout":full,
+        json!({"job_id":"gained","source":source,"sound_source":"reference-waveforms","destination":"gained","sample_rate":16000,"layout":full,
             "keep_for_review":true,"gain_db":suggested}),
     );
     let report = &gained["render"];
@@ -197,7 +197,7 @@ fn source_gain_gives_headroom_without_changing_requests_that_omit_it() {
         ),
         (
             json!({"job_id":"too-fine","source":source,"destination":"y","layout":full,"gain_db":-1.25}),
-            "",
+            "/gain_db",
         ),
     ] {
         let refused = service.call("render_preview", arguments);

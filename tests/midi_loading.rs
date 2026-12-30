@@ -215,7 +215,7 @@ fn all_source_events_and_bytes_load_without_an_editable_projection() {
         1
     );
     drop(resumed);
-    // A preexisting content-addressed object cannot silently substitute bytes.
+    // A damaged object never stands in for the source; loading it again restores it.
     std::fs::write(
         root.join(".tunemend/objects")
             .join(source.as_str().unwrap()),
@@ -224,13 +224,14 @@ fn all_source_events_and_bytes_load_without_an_editable_projection() {
     .unwrap();
     std::fs::write(root.join("source.rmi"), &bytes).unwrap();
     let mut corrupted = Service::new(&root);
-    let result = corrupted.call(
+    let result = corrupted.call("inspect_midi", json!({"source": source}));
+    assert_eq!(result.status, Status::Error);
+    ok(
+        &mut corrupted,
         "load_midi",
         json!({"job_id": "reload-corrupt", "path": "source.rmi"}),
     );
-    assert_eq!(result.status, Status::Error);
-    let result = corrupted.call("inspect_midi", json!({"source": source}));
-    assert_eq!(result.status, Status::Blocked);
+    ok(&mut corrupted, "inspect_midi", json!({"source": source}));
     drop(corrupted);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -406,4 +407,65 @@ fn opaque_containers_load_directly_and_keep_parent_and_child_identity() {
     assert_eq!(std::fs::read(root.join("out/archive.bin")).unwrap(), bytes);
     drop(service);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn two_midi_inputs_compare_by_path_or_source_id_in_pages() {
+    let root = std::env::temp_dir().join(format!("tunemend-comparing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let song = |velocity: u8| {
+        let mut events = Vec::new();
+        for key in 60..66 {
+            for vel in [velocity, 0] {
+                events.push(midi(MidiMessage::NoteOn {
+                    key: key.into(),
+                    vel: vel.into(),
+                }));
+            }
+        }
+        events.push(TrackEventKind::Meta(MetaMessage::EndOfTrack));
+        file(Format::SingleTrack, Timing::Metrical(u15::new(480)), events)
+    };
+    std::fs::write(root.join("a.mid"), song(100)).unwrap();
+    std::fs::write(root.join("b.mid"), song(90)).unwrap();
+    let mut service = Service::new(&root);
+    let loaded = ok(
+        &mut service,
+        "load_midi",
+        json!({"job_id": "load", "path": "a.mid"}),
+    );
+    let same = ok(
+        &mut service,
+        "compare_midi",
+        json!({"reference": "a.mid", "candidate": loaded["source"]}),
+    );
+    assert_eq!(same["byte_identical"], true);
+    let mut locations = Vec::new();
+    let mut offset = json!(0);
+    while !offset.is_null() {
+        let page = ok(
+            &mut service,
+            "compare_midi",
+            json!({"reference": loaded["source"], "candidate": "b.mid", "offset": offset, "limit": 4}),
+        );
+        assert_eq!(page["total_differences"], 6);
+        for difference in page["differences"].as_array().unwrap() {
+            locations.push(difference["location"].to_string());
+        }
+        offset = page["next_cursor"].clone();
+    }
+    locations.dedup();
+    assert_eq!(
+        locations.len(),
+        6,
+        "every changed velocity once: {locations:?}"
+    );
+    let missing = service.call(
+        "compare_midi",
+        json!({"reference": "a.mid", "candidate": "none.mid"}),
+    );
+    assert_eq!(missing.status, Status::Blocked);
+    assert_eq!(missing.diagnostics[0].location, "/candidate");
+    let _ = std::fs::remove_dir_all(&root);
 }

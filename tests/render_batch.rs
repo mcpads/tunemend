@@ -452,7 +452,7 @@ fn levels_beyond_full_scale_are_reported_apart_from_the_encoding_clamp() {
         let response = ok(
             s,
             "render_batch",
-            json!({"job_id": job, "project": "village", "format": format}),
+            json!({"job_id": job, "project": "village", "format": format, "sound_source": "reference-waveforms"}),
         );
         (renders(&response)[0].clone(), response)
     };
@@ -509,7 +509,7 @@ fn levels_beyond_full_scale_are_reported_apart_from_the_encoding_clamp() {
     let preview = ok(
         &mut s,
         "render_preview",
-        json!({"job_id": "loud-preview", "project": "village", "layout": {"kind": "full", "loop_passes": 1}}),
+        json!({"job_id": "loud-preview", "project": "village", "sound_source": "reference-waveforms", "layout": {"kind": "full", "loop_passes": 1}}),
     );
     assert_eq!(
         preview.result["render"]["sha256"],

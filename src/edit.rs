@@ -92,6 +92,12 @@ pub enum EditOperation {
     AddVoice {
         voice: Voice,
     },
+    /// Removes a voice with everything it has: notes, control lanes, clips,
+    /// mixer strip, sends, automation, effects and instrument. A sidechain
+    /// keyed by it must be changed in the same request.
+    RemoveVoice {
+        id: String,
+    },
     AddNotes {
         notes: Vec<Note>,
     },
@@ -423,7 +429,16 @@ pub(crate) fn apply_edit_with(
         stacked,
         &mut Report::new("/result", &mut diagnostics),
     );
+    for diagnostic in &mut diagnostics {
+        point_at_request(diagnostic, &result, request);
+    }
     check_edit_bounds(
+        base,
+        &result,
+        request,
+        &mut Report::new("", &mut diagnostics),
+    );
+    check_held_controls(
         base,
         &result,
         request,
@@ -434,6 +449,107 @@ pub(crate) fn apply_edit_with(
     } else {
         Err(diagnostics)
     }
+}
+
+/// Moves a problem of a resulting note to the last operation of the request
+/// that wrote the note, and names the note: its index in the result means
+/// nothing to the caller.
+fn point_at_request(diagnostic: &mut Diagnostic, result: &Composition, request: &EditRequest) {
+    let Some(rest) = diagnostic.location.strip_prefix("/result/notes/") else {
+        return;
+    };
+    let rest = rest.to_owned();
+    let (index, field) = rest
+        .split_once('/')
+        .map_or((rest.as_str(), None), |(i, f)| (i, Some(f)));
+    let Some(note) = index
+        .parse::<usize>()
+        .ok()
+        .and_then(|i| result.notes.get(i))
+    else {
+        return;
+    };
+    let id = note.id.as_str();
+    let written = request
+        .operations
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(k, op)| {
+            let j = match op {
+                EditOperation::AddNotes { notes } => notes.iter().rposition(|n| n.id == id),
+                EditOperation::UpdateNotes { notes } => notes.iter().rposition(|n| n.id == id),
+                _ => None,
+            }?;
+            Some((k, j))
+        });
+    if let Some((k, j)) = written {
+        diagnostic.location = format!("/operations/{k}/notes/{j}");
+        if let Some(field) = field {
+            diagnostic.location.push_str(&format!("/{field}"));
+        }
+    }
+    let named = format!("`{id}`");
+    if !diagnostic.message.contains(&named) {
+        diagnostic.message.push_str(&format!(" (note {named})"));
+    }
+}
+
+/// Reports controller changes whose value lasts outside the scope or into
+/// protected time: a point holds until the lane's next one. Only new edits are
+/// checked; revisions stored by earlier builds were accepted point by point.
+fn check_held_controls(
+    base: &Composition,
+    result: &Composition,
+    request: &EditRequest,
+    report: &mut Report,
+) {
+    let end = base.playback.end.max(result.playback.end);
+    let lanes = |c: &Composition| -> BTreeMap<(String, ControlKind), Vec<ControlPoint>> {
+        c.control_lanes
+            .iter()
+            .map(|l| ((l.voice.clone(), l.kind), l.points.clone()))
+            .collect()
+    };
+    let (before, after) = (lanes(base), lanes(result));
+    let none = Vec::new();
+    for key in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+        let old = before.get(key).unwrap_or(&none);
+        let new = after.get(key).unwrap_or(&none);
+        if old == new {
+            continue;
+        }
+        let value = |points: &[ControlPoint], at: u64| held_value(key.1, points, at);
+        let times: BTreeSet<u64> = old.iter().chain(new).map(|p| p.at).collect();
+        let times: Vec<u64> = times.into_iter().filter(|t| *t < end).collect();
+        let mut held: Vec<(u64, u64)> = Vec::new();
+        for (i, &at) in times.iter().enumerate() {
+            if value(old, at) == value(new, at) {
+                continue;
+            }
+            let until = times.get(i + 1).copied().unwrap_or(end);
+            match held.last_mut() {
+                Some(last) if last.1 == at => last.1 = until,
+                _ => held.push((at, until)),
+            }
+        }
+        let versions: Vec<_> = held.iter().map(|s| (key.0.as_str(), Some(*s))).collect();
+        check_change(
+            request,
+            &versions,
+            report,
+            format!("the value the {:?} control of `{}` holds", key.1, key.0),
+        );
+    }
+}
+
+/// The value a lane holds at `at`.
+fn held_value(kind: ControlKind, points: &[ControlPoint], at: u64) -> i32 {
+    points
+        .iter()
+        .take_while(|p| p.at <= at)
+        .last()
+        .map_or(kind.initial_value(), |p| p.value)
 }
 
 /// Runs the operations in order without checking the result.
@@ -569,9 +685,33 @@ impl Random {
     }
 }
 
+fn remove_voice(composition: &mut Composition, id: &str, report: &mut Report) {
+    if !composition.voices.iter().any(|v| v.id == id) {
+        report.push(
+            Code::UnknownReference,
+            "id",
+            format!("voice `{id}` does not exist at this point of the request"),
+        );
+        return;
+    }
+    let own = |target: &MixTarget| matches!(target, MixTarget::Voice { id: voice } if voice == id);
+    composition.voices.retain(|v| v.id != id);
+    composition.notes.retain(|n| n.voice != id);
+    composition.control_lanes.retain(|l| l.voice != id);
+    let mix = &mut composition.mix;
+    mix.voices.retain(|s| s.voice != id);
+    mix.sends.retain(|s| s.voice != id);
+    mix.automation.retain(|l| !own(&l.target));
+    mix.effects.retain(|c| !own(&c.target));
+    mix.effect_automation.retain(|l| !own(&l.target));
+    mix.instruments.retain(|i| i.voice != id);
+    mix.clips.retain(|c| c.voice != id);
+}
+
 fn apply_operation(composition: &mut Composition, operation: &EditOperation, report: &mut Report) {
     match operation {
         EditOperation::AddVoice { voice } => composition.voices.push(voice.clone()),
+        EditOperation::RemoveVoice { id } => remove_voice(composition, id, report),
         EditOperation::AddNotes { notes } => composition.notes.extend(notes.iter().cloned()),
         EditOperation::UpdateNotes { notes } => {
             for (j, update) in notes.iter().enumerate() {
@@ -669,9 +809,20 @@ fn apply_operation(composition: &mut Composition, operation: &EditOperation, rep
                         format!("note `{}` crosses the source range boundary", note.id),
                     );
                 } else if inside {
+                    let Some(start) = target_start.checked_add(note.start - source.start) else {
+                        report.push(
+                            Code::ValueOutOfRange,
+                            "target_start",
+                            format!(
+                                "the copy of note `{}` starts past the last position",
+                                note.id
+                            ),
+                        );
+                        continue;
+                    };
                     copies.push(Note {
                         id: format!("{}@{target_start}", note.id),
-                        start: target_start + (note.start - source.start),
+                        start,
                         ..note.clone()
                     });
                 }
@@ -1057,7 +1208,13 @@ pub(crate) fn check_edit_bounds(
         let versions: Vec<(&str, Option<(u64, u64)>)> = before
             .iter()
             .filter(|p| !after.contains(p))
-            .chain(after.iter().filter(|p| !before.contains(p)))
+            .chain(after.iter().filter(|p| {
+                // A point exactly at the end of the scope that keeps the value
+                // the base has there ends the change instead of adding one.
+                let ends_change = request.scope.range.is_some_and(|r| r.end == p.at)
+                    && held_value(key.1, before, p.at) == p.value;
+                !before.contains(p) && !(ends_change && !protected_at(request, &key.0, p.at))
+            }))
             .map(|point| (key.0.as_str(), Some((point.at, point.at.saturating_add(1)))))
             .collect();
         if !versions.is_empty() {
@@ -1070,6 +1227,14 @@ pub(crate) fn check_edit_bounds(
         }
     }
     crate::mix::check_mix_bounds(base, result, request, report);
+}
+
+fn protected_at(request: &EditRequest, voice: &str, at: u64) -> bool {
+    request.protections.iter().any(|p| {
+        p.voice == voice
+            && p.range
+                .is_none_or(|range| range.overlaps(at, at.saturating_add(1)))
+    })
 }
 
 /// Reports a change once, considering every version of the changed item: a
@@ -1093,11 +1258,22 @@ pub(crate) fn check_change(
         };
         voice_allowed && range_allowed
     };
-    if !versions.iter().all(allowed) {
+    if let Some((voice, span)) = versions.iter().find(|v| !allowed(v)) {
+        let voice_allowed = allowed(&(voice, scope.range.map(|r| (r.start, r.start))));
+        let place = match (scope.range, span) {
+            (Some(range), Some((start, end))) if voice_allowed => format!(
+                " at {start}..{end}; the range is {}..{}, its end excluded",
+                range.start, range.end
+            ),
+            (Some(_), None) if voice_allowed => {
+                "; it has no time, so a request with a range cannot change it".into()
+            }
+            _ => String::new(),
+        };
         report.push(
             Code::OutOfScope,
             "scope",
-            format!("{what} changes outside the request scope"),
+            format!("{what} changes outside the request scope{place}"),
         );
     }
     for (i, protection) in request.protections.iter().enumerate() {

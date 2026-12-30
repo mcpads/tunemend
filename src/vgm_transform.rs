@@ -72,7 +72,7 @@ pub struct CopyChanges {
     pub transpose_channels: Option<Vec<u8>>,
     /// Channels to silence: SN76489 0..3 (attenuation set to 15), AY 0..2
     /// (amplitude 0), Game Boy 0..3 (NR51 routing bits cleared), NES 0..4
-    /// ($4015 enable bits cleared).
+    /// ($4015 enable bits cleared; for the DMC also every $4011 level held at 0).
     #[serde(default)]
     pub mute_channels: Option<Vec<u8>>,
     /// New header clock for the family (the dual-chip and other flag bits are kept).
@@ -247,9 +247,9 @@ trait Processor: Clone {
     fn other(&mut self, _command: Cmd, _kind: Kind, _losses: &mut Losses) -> Option<Vec<Vec<u8>>> {
         None
     }
-    /// The register image after each output command of the family, replayed
-    /// on a fresh chip, for readback.
-    fn replay(&self, output: &Vgm) -> Vec<(usize, Vec<u16>)>;
+    /// Replays the output on a fresh chip, for readback: visits the index of
+    /// each output command of the family with the register image after it.
+    fn replay(&self, output: &Vgm, visit: &mut dyn FnMut(usize, Vec<u16>));
     /// The register image before any write.
     fn initial(&self) -> Vec<u16>;
     /// Applies output commands to the output state; returns its image.
@@ -525,18 +525,14 @@ impl Processor for SnCopy {
         }
         self.output.registers()
     }
-    fn replay(&self, output: &Vgm) -> Vec<(usize, Vec<u16>)> {
+    fn replay(&self, output: &Vgm, visit: &mut dyn FnMut(usize, Vec<u16>)) {
         let mut state = SnState::new();
-        output
-            .commands
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.kind == Kind::PsgWrite)
-            .map(|(i, c)| {
+        for (i, c) in output.commands.iter().enumerate() {
+            if c.kind == Kind::PsgWrite {
                 state.write(output.bytes[c.offset + 1]);
-                (i, state.registers())
-            })
-            .collect()
+                visit(i, state.registers());
+            }
+        }
     }
 }
 
@@ -733,6 +729,9 @@ impl RegCopy {
                     .fold(0u8, |m, c| m | (1 << c));
                 (mask != 0).then_some(data & !mask)
             }
+            // $4011 sets the DMC output level even while the channel is
+            // disabled. 0 is the power-on level, so holding it makes no step.
+            RegFamily::Nes if register == 0x11 => self.mute[4].then_some(0),
             _ => None,
         }
     }
@@ -924,20 +923,16 @@ impl Processor for RegCopy {
         }
         self.image()
     }
-    fn replay(&self, output: &Vgm) -> Vec<(usize, Vec<u16>)> {
+    fn replay(&self, output: &Vgm, visit: &mut dyn FnMut(usize, Vec<u16>)) {
         let n = self.family.registers();
         let mut regs = [vec![0u8; n], vec![0u8; n]];
-        output
-            .commands
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| self.member(c.kind, &output.bytes[c.offset..c.offset + c.length]))
-            .map(|(i, c)| {
-                let raw = &output.bytes[c.offset..c.offset + c.length];
+        for (i, c) in output.commands.iter().enumerate() {
+            let raw = &output.bytes[c.offset..c.offset + c.length];
+            if self.member(c.kind, raw) {
                 regs[usize::from(raw[1] >> 7)][usize::from(raw[1] & 0x7f)] = raw[2];
-                (i, regs.iter().flatten().map(|&r| u16::from(r)).collect())
-            })
-            .collect()
+                visit(i, regs.iter().flatten().map(|&r| u16::from(r)).collect());
+            }
+        }
     }
 }
 
@@ -1189,33 +1184,98 @@ impl Processor for SnToAy {
         }
         self.output.iter().map(|&r| u16::from(r)).collect()
     }
-    fn replay(&self, output: &Vgm) -> Vec<(usize, Vec<u16>)> {
+    fn replay(&self, output: &Vgm, visit: &mut dyn FnMut(usize, Vec<u16>)) {
         let mut regs = [0u8; 16];
-        output
-            .commands
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.kind == Kind::AyWrite)
-            .map(|(i, c)| {
+        for (i, c) in output.commands.iter().enumerate() {
+            if c.kind == Kind::AyWrite {
                 let raw = &output.bytes[c.offset..c.offset + 3];
                 if raw[1] < 16 {
                     regs[usize::from(raw[1])] = raw[2];
                 }
-                (i, regs.iter().map(|&r| u16::from(r)).collect())
-            })
-            .collect()
+                visit(i, regs.iter().map(|&r| u16::from(r)).collect());
+            }
+        }
     }
 }
 
 // --- Stream rewriting ----------------------------------------------------
 
+/// The commands emitted for one original command; `None` keeps its bytes.
+type Emitted = Option<Vec<Vec<u8>>>;
+
 struct Rewritten {
-    /// Commands emitted for each original command.
-    emitted: Vec<Vec<Vec<u8>>>,
+    emitted: Vec<Emitted>,
     changes: Vec<Value>,
-    /// (original index of the group's last command, output image).
-    checkpoints: Vec<(usize, Vec<u16>)>,
+    checkpoints: Checkpoints,
     loop_consistent: Option<bool>,
+}
+
+/// The planned register image after each group, kept as the registers that
+/// differ from the image before it.
+struct Checkpoints {
+    initial: Vec<u16>,
+    last: Vec<u16>,
+    /// (original index of the group's last command, end of its `changed` run).
+    groups: Vec<(usize, usize)>,
+    changed: Vec<(u16, u16)>,
+}
+
+impl Checkpoints {
+    fn new(initial: Vec<u16>) -> Self {
+        Self {
+            last: initial.clone(),
+            initial,
+            groups: Vec::new(),
+            changed: Vec::new(),
+        }
+    }
+    fn push(&mut self, end: usize, image: Vec<u16>) {
+        for (r, (&now, &before)) in image.iter().zip(&self.last).enumerate() {
+            if now != before {
+                self.changed.push((r as u16, now));
+            }
+        }
+        self.groups.push((end, self.changed.len()));
+        self.last = image;
+    }
+    /// Compares each planned image with the one replayed from the output;
+    /// returns how many match and the groups that do not.
+    fn compare<P: Processor>(
+        &self,
+        processor: &P,
+        output: &Vgm,
+        placement: &Placement,
+    ) -> (usize, Vec<usize>) {
+        let (mut matched, mut mismatched) = (0usize, Vec::new());
+        let mut planned = self.initial.clone();
+        let mut replayed = processor.initial();
+        let (mut next, mut applied) = (0usize, 0usize);
+        // Settles the groups whose output ends before output command `index`.
+        let mut settle = |index: usize, replayed: &[u16]| {
+            while let Some(&(end, changed)) = self.groups.get(next) {
+                let (first, count) = placement[end];
+                if first + count > index {
+                    break;
+                }
+                for &(r, value) in &self.changed[applied..changed] {
+                    planned[usize::from(r)] = value;
+                }
+                applied = changed;
+                next += 1;
+                if planned == replayed {
+                    matched += 1;
+                } else {
+                    mismatched.push(end);
+                }
+            }
+        };
+        processor.replay(output, &mut |index, image| {
+            settle(index, &replayed);
+            replayed = image;
+        });
+        settle(usize::MAX, &replayed);
+        (matched, mismatched)
+    }
 }
 
 fn groups(vgm: &Vgm, member: impl Fn(Kind, &[u8]) -> bool) -> Vec<(usize, usize)> {
@@ -1246,12 +1306,9 @@ fn rewrite<P: Processor>(vgm: &Vgm, processor: &mut P, losses: &mut Losses) -> R
         }
     };
     let runs = groups(vgm, |k, r| processor.member(k, r));
-    let mut emitted: Vec<Vec<Vec<u8>>> = (0..vgm.commands.len())
-        .map(|i| vec![cmd(i).raw.to_vec()])
-        .collect();
+    let mut emitted: Vec<Emitted> = vec![None; vgm.commands.len()];
     let mut changes = Vec::new();
-    let mut checkpoints = Vec::new();
-    let mut first_pass = Vec::new();
+    let mut checkpoints = Checkpoints::new(processor.initial());
     let mut run = runs.iter().peekable();
     let mut i = 0;
     while i < vgm.commands.len() {
@@ -1264,13 +1321,10 @@ fn rewrite<P: Processor>(vgm: &Vgm, processor: &mut P, losses: &mut Losses) -> R
                 changes.push(json!({"commands":[start, end],"offset":commands[0].offset,
                     "before":original.iter().map(|b| hex(b)).collect::<Vec<_>>(),
                     "after":result.commands.iter().map(|b| hex(b)).collect::<Vec<_>>(),"reasons":result.reasons}));
-                emitted[start] = result.commands.clone();
-                for slot in &mut emitted[start + 1..=end] {
-                    slot.clear();
-                }
+                emitted[start] = Some(result.commands);
+                emitted[start + 1..=end].fill(Some(Vec::new()));
             }
-            first_pass.push((start, end, result.commands));
-            checkpoints.push((end, result.image));
+            checkpoints.push(end, result.image);
             i = end + 1;
             continue;
         }
@@ -1278,7 +1332,7 @@ fn rewrite<P: Processor>(vgm: &Vgm, processor: &mut P, losses: &mut Losses) -> R
         if let Some(replacement) = processor.other(command, vgm.commands[i].kind, losses) {
             changes.push(json!({"commands":[i, i],"offset":command.offset,"before":[hex(command.raw)],
                 "after":replacement.iter().map(|b| hex(b)).collect::<Vec<_>>(),"reasons":[format!("{} dropped", vgm.commands[i].kind.name())]}));
-            emitted[i] = replacement;
+            emitted[i] = Some(replacement);
         }
         i += 1;
     }
@@ -1289,12 +1343,18 @@ fn rewrite<P: Processor>(vgm: &Vgm, processor: &mut P, losses: &mut Losses) -> R
         let mut wanted = processor.clone();
         let mut actual = processor.clone();
         let mut scratch = Losses::default();
-        let differing = first_pass.iter().filter(|(start, ..)| *start >= l).find(|(start, end, commands)| {
-            let input: Vec<Cmd> = (*start..=*end).map(cmd).collect();
-            let image = actual.apply_output(commands);
+        let differing = runs.iter().filter(|(start, _)| *start >= l).find(|&&(start, end)| {
+            let input: Vec<Cmd> = (start..=end).map(cmd).collect();
+            let image = match &emitted[start] {
+                Some(commands) => actual.apply_output(commands),
+                None => {
+                    let kept: Vec<Vec<u8>> = input.iter().map(|c| c.raw.to_vec()).collect();
+                    actual.apply_output(&kept)
+                }
+            };
             wanted.group(&input, &mut scratch).image != image
         });
-        if let Some((start, ..)) = differing {
+        if let Some((start, _)) = differing {
             losses.add(
                 LossCode::LoopEntryStateDiffers,
                 *start,
@@ -1352,18 +1412,31 @@ type Placement = Vec<(usize, usize)>;
 fn assemble(
     vgm: &Vgm,
     header: &Header,
-    emitted: &[Vec<Vec<u8>>],
+    emitted: &[Emitted],
 ) -> Result<(Vec<u8>, Placement), Refusal> {
     let mut bytes = header.bytes.clone();
     let grown = bytes.len() - vgm.data_start;
     let mut placement = Vec::with_capacity(emitted.len());
     let mut count = 0usize;
-    for commands in emitted {
-        placement.push((count, commands.len()));
-        for c in commands {
-            bytes.extend_from_slice(c);
-        }
-        count += commands.len();
+    // Where each original command's output starts.
+    let mut starts = Vec::with_capacity(emitted.len());
+    for (command, replacement) in vgm.commands.iter().zip(emitted) {
+        starts.push(bytes.len());
+        let written = match replacement {
+            Some(commands) => {
+                for c in commands {
+                    bytes.extend_from_slice(c);
+                }
+                commands.len()
+            }
+            None => {
+                bytes
+                    .extend_from_slice(&vgm.bytes[command.offset..command.offset + command.length]);
+                1
+            }
+        };
+        placement.push((count, written));
+        count += written;
     }
     let new_stream_end = bytes.len();
     bytes.extend_from_slice(&vgm.bytes[vgm.stream_end..]);
@@ -1394,16 +1467,9 @@ fn assemble(
         })?;
         // The first output command at or after the loop command.
         let target = (l..emitted.len())
-            .find(|&i| !emitted[i].is_empty())
+            .find(|&i| placement[i].1 > 0)
             .expect("the end command is kept");
-        let mut offset = vgm.data_start + grown;
-        for (i, commands) in emitted.iter().enumerate() {
-            if i == target {
-                break;
-            }
-            offset += commands.iter().map(Vec::len).sum::<usize>();
-        }
-        put32(&mut bytes, 0x1c, (offset - 0x1c) as u32);
+        put32(&mut bytes, 0x1c, (starts[target] - 0x1c) as u32);
     }
     if grown > 0 {
         put32(&mut bytes, 0x34, (vgm.data_start + grown - 0x34) as u32);
@@ -1443,7 +1509,7 @@ fn readback<P: Processor>(
     output_bytes: &[u8],
     processor: &P,
     rewritten: &Rewritten,
-    placement: &[(usize, usize)],
+    placement: &Placement,
     input_member: impl Fn(Kind, &[u8]) -> bool,
     header: &[Value],
 ) -> Result<Value, String> {
@@ -1462,34 +1528,21 @@ fn readback<P: Processor>(
     };
     let loop_equal = loop_at(&output) == loop_at(input);
     // Commands outside the transformed stream: same bytes, same order, same time.
-    let others = |v: &Vgm, member: &dyn Fn(Kind, &[u8]) -> bool| -> Vec<(u64, Vec<u8>)> {
+    fn others<'a>(
+        v: &'a Vgm,
+        member: impl Fn(Kind, &[u8]) -> bool + 'a,
+    ) -> impl Iterator<Item = (u64, &'a [u8])> {
         v.commands
             .iter()
-            .filter(|c| !member(c.kind, &v.bytes[c.offset..c.offset + c.length]))
-            .map(|c| (c.at, v.bytes[c.offset..c.offset + c.length].to_vec()))
-            .collect()
-    };
-    let input_others = others(input, &input_member);
-    let output_others = others(&output, &|k, r| processor.output_member(k, r));
-    let others_identical = input_others == output_others;
-    // Register images after each rewritten group, replayed from the new bytes.
-    let replayed: BTreeMap<usize, Vec<u16>> = processor.replay(&output).into_iter().collect();
-    let initial = processor.initial();
-    let mut checked = 0usize;
-    let mut mismatched = Vec::new();
-    for (end, image) in &rewritten.checkpoints {
-        // Output commands emitted up to and including this group.
-        let emitted: usize = placement[..=*end].iter().map(|p| p.1).sum();
-        let found = match emitted {
-            0 => &initial,
-            n => replayed.range(..n).next_back().map_or(&initial, |(_, v)| v),
-        };
-        if found == image {
-            checked += 1;
-        } else {
-            mismatched.push(*end);
-        }
+            .map(|c| (c, &v.bytes[c.offset..c.offset + c.length]))
+            .filter(move |(c, raw)| !member(c.kind, raw))
+            .map(|(c, raw)| (c.at, raw))
     }
+    let others_identical =
+        others(input, &input_member).eq(others(&output, |k, r| processor.output_member(k, r)));
+    let other_commands = others(input, &input_member).count();
+    // Register images after each rewritten group, replayed from the new bytes.
+    let (checked, mismatched) = rewritten.checkpoints.compare(processor, &output, placement);
     let gd3_identical = match (&input.gd3, &output.gd3) {
         (Some(Ok(a)), Some(Ok(b))) => input.bytes[a.offset..a.end] == output.bytes[b.offset..b.end],
         (None, None) => true,
@@ -1503,7 +1556,7 @@ fn readback<P: Processor>(
     let report = json!({"parsed":true,"version":output.version_text(),"commands":output.commands.len(),
         "total_samples_equal":total_equal,"total_samples":output.total_samples(),"loop_at_same_sample":loop_equal,
         "loop_consistent_on_reentry":rewritten.loop_consistent,
-        "other_commands_identical":others_identical,"other_commands":input_others.len(),
+        "other_commands_identical":others_identical,"other_commands":other_commands,
         "register_checkpoints_matched":checked,"register_checkpoints_mismatched":mismatched,
         "gd3_identical":gd3_identical,"bytes_after_end_identical":tail_identical,
         "only_declared_header_fields_changed":unexpected_header.is_empty()});
@@ -1796,6 +1849,20 @@ fn copy(vgm: &Vgm, changes: &CopyChanges) -> Result<Outcome, Refusal> {
                     "the header declares an AY variant that is not modelled",
                 );
             }
+            if family == TransformFamily::NesApu && mute[4] {
+                let levels = vgm
+                    .commands
+                    .iter()
+                    .filter(|c| c.kind == Kind::NesWrite)
+                    .map(|c| &vgm.bytes[c.offset..c.offset + c.length])
+                    .filter(|raw| raw[1] & 0x7f == 0x11 && raw[2] & 0x7f != 0)
+                    .count();
+                if levels > 0 {
+                    context.push(format!(
+                        "muting the DMC holds its output level at 0: {levels} $4011 level write(s) now write 0, which removes PCM played through $4011; the NES mixer is nonlinear, so triangle and noise sound louder where the level was higher"
+                    ));
+                }
+            }
             let mut mute = mute.clone();
             mute.resize(5, false);
             let mut processor =
@@ -1862,13 +1929,19 @@ fn outcome(
     approximations: Option<Value>,
 ) -> Outcome {
     let original = vgm.commands.len();
-    let output: usize = rewritten.emitted.iter().map(Vec::len).sum();
-    let unchanged = (0..original)
-        .filter(|&i| {
-            rewritten.emitted[i].len() == 1
-                && rewritten.emitted[i][0]
-                    == vgm.bytes
-                        [vgm.commands[i].offset..vgm.commands[i].offset + vgm.commands[i].length]
+    let output: usize = rewritten
+        .emitted
+        .iter()
+        .map(|e| e.as_ref().map_or(1, Vec::len))
+        .sum();
+    let unchanged = vgm
+        .commands
+        .iter()
+        .zip(&rewritten.emitted)
+        .filter(|(c, emitted)| {
+            emitted
+                .as_ref()
+                .is_none_or(|e| e.len() == 1 && e[0] == vgm.bytes[c.offset..c.offset + c.length])
         })
         .count();
     let replacement: usize = rewritten
@@ -2108,6 +2181,20 @@ pub fn transform(vgm: &Vgm, request: Request) -> Result<Outcome, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoints_store_only_changed_registers() {
+        let mut checkpoints = Checkpoints::new(vec![0; 96]);
+        let mut image = vec![0u16; 96];
+        for group in 0..1000 {
+            image[group % 96] = group as u16 + 1;
+            checkpoints.push(group, image.clone());
+            checkpoints.push(group, image.clone());
+        }
+        assert_eq!(checkpoints.groups.len(), 2000);
+        assert_eq!(checkpoints.changed.len(), 1000);
+        assert_eq!(checkpoints.last, image);
+    }
 
     #[test]
     fn attenuation_maps_to_the_nearest_ay_level() {

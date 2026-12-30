@@ -309,7 +309,10 @@ fn malformed_and_out_of_bounds_inputs_are_refused_with_locations() {
         "compare_audio",
         json!({"base": {"path": "good.wav"}, "candidate": {"path": "good.wav"}}),
     );
-    assert_eq!(refusal(&unknown), ("schema_mismatch".into(), "".into()));
+    assert_eq!(
+        refusal(&unknown),
+        ("schema_mismatch".into(), "/base".into())
+    );
     assert!(
         unknown.diagnostics[0]
             .message

@@ -1,5 +1,17 @@
 # Review and delivery
 
+## Compare on the screen
+
+Name each version in plain language. Share the link returned by `present_review`. The person can mark the current position, drag on the waveform and choose **Mark selected range**, or send a comment alone. Selecting a saved range brings back its version and replay controls. Each waveform is scaled to its own peak for navigation.
+
+**Draft saved** means the person can come back to the draft. **Send to AI** sends the current marks and text together. After **Sent**, the person can ask you to read them in the conversation. The page does not start a model turn. Later edits stay in a new draft. If the connection drops, keep the page open and use **Retry save** or **Check delivery** as prompted. If another window edited the draft, let the person compare both copies and choose which to keep.
+
+With several versions the screen matches their loudness unless the person turns that off, so an overall level change will not be heard there: say so when level is the change. For a loop, present a render with two or more passes; **Repeat loop** then returns without a gap.
+
+## Loop files for a game
+
+A game or player that repeats a whole WAV needs `render_batch` with `spans: [{"kind": "loop"}]`: the loop region with the decays of its own end already ringing at the start, and no tail. Decays longer than the loop, such as a long delay, are included from every earlier pass. Deliver the introduction as an excerpt `[0, loop_start)` with `tail: "cut"`. A `full` render with a cut tail loses those decays at the return and is audibly quieter there.
+
 ## Investigate feedback
 
 Read new marks with `read_feedback`, continuing from the last cursor. Inspect the marked revision, loop pass, surrounding notes and other voices. A mark near a repeated section may concern the loop return rather than the note under the cursor.
@@ -22,7 +34,7 @@ For pitch, render a single line or chip channel before measuring. A chord's comm
 
 Use `compare_audio` with identical layouts and zero alignment offset unless the starts actually differ. To check one recorded channel against a mono export, set zero-based `channel` on that audio input; omit it to keep all channels. `identical` checks length and samples; `overlap_identical` only covers shared samples. A low gain-matched residual with a nonzero gain difference indicates a change mainly in level.
 
-For a loop seam, render three passes. From the returned timing, let I be intro seconds and L loop seconds. Compare pass 2 (`I + L` to `I + 2L`) with pass 3 (`I + 2L` to `I + 3L`) in the same render. Both include the previous pass's tail. Report remaining differences and where they occur; equality establishes repeatability, not musical quality. Comparing passes 1 and 2 also reveals the intro-to-loop transition.
+For a loop seam, render three passes. From the returned timing, let I be intro seconds and L loop seconds. Compare pass 2 (`I + L` to `I + 2L`) with pass 3 (`I + 2L` to `I + 3L`) in the same render. Both include the previous pass's tail. Report remaining differences and where they occur; equality establishes repeatability, not musical quality. A loop that is not a whole number of samples long shifts each pass by a fraction of a sample, which leaves a residual on bright sounds without any audible seam; judge the seam by the step from the last to the first sample against the steps inside the file. Comparing passes 1 and 2 also reveals the intro-to-loop transition.
 
 Measurements describe the rendered model. Say whether you actually listened, and keep target playback claims tied to runtime evidence.
 
@@ -40,6 +52,8 @@ Section renders normally include decay tails. Choose `tail: "cut"` for files tha
 
 `export_project` delivers MIDI, an editable bundle, a report and selected audio. Inspect its MIDI/bundle readback results and `not_in_midi` information. Report the profile actually checked separately: export does not run constraint checks.
 
+After interruption, retry `export_project` with the same workspace, arguments and job ID. Leave the folder and its temporary sibling untouched. A prepared delivery can finish on retry even if the project has advanced. If the files have changed, preserve them. Use a fresh job ID and new folder for a new export, specifying the intended revision.
+
 Choose the audio and record policy together:
 
 - For a self-contained selection, use `render_audio: "listed"`, the required `render_ids` and `render_records: "delivered"`. Include every render referenced by a presentation or feedback mark.
@@ -47,6 +61,8 @@ Choose the audio and record policy together:
 - Keep referenced source data and objects unless the receiver already has them. A bundle depends on those bytes for later edits.
 
 For missing WAVs, `missing_renders: "regenerate"` restores all and checks recorded hashes. Alternatively use `missing_renders: "without_audio"` with selected `regenerate_renders`; presented renders must be included. Later `render_batch` regeneration restores a recorded render without changing its settings. A hash mismatch is a failed restoration, not a reason to silently replace history.
+
+When renders take too much disk space, `discard_render_audio` in the `audio` group deletes the WAVs of renders that were never presented or marked and are not of the head revision. That includes loop files and stems of earlier revisions, so export what the person wants to keep and ask first; records stay and `regenerate_renders` restores the audio. Audio this version cannot make again is kept (`kept_not_restorable`); delete it with `allow_permanent_loss` only when the person agrees. Afterwards export with `render_audio: "presented"` or `"listed"`; the default delivers every render and refuses while one has no audio.
 
 A project imported from original MIDI keeps those bytes in its bundle. After `import_project`, its result's `midi_source.source` is the same source ID as when it was first loaded, now loaded in this workspace: `export_midi_source` returns the exact original, and `inspect_midi` and source `render_preview` work without calling `load_midi` again.
 

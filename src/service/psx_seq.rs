@@ -107,6 +107,10 @@ pub struct RenderPsxSequenceInput {
     /// When all 24 SPU voices are occupied; default refuse.
     #[serde(default, skip_serializing_if = "is_refuse")]
     pub voice_overflow: Overflow,
+    /// Declared readings of VAG regions that otherwise do not decode: a repeat
+    /// address (loop_offset) or reserved shifts as 9. The bank is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vag_readings: Vec<crate::vab::RegionReading>,
     /// Optional gain in dB (-120.0..12.0, one decimal) applied to every float
     /// sample after rendering, for headroom; omitted, the samples are
     /// unscaled. Reported with the peak before it.
@@ -179,11 +183,7 @@ impl Service {
         if sha256_hex(&serde_json::to_vec(&record).expect("serializes")) != id {
             return Err(ToolResponse::error("PSX sequence identity mismatch"));
         }
-        let bytes = std::fs::read(self.store_ref()?.object_path(&record.bytes))
-            .map_err(|e| ToolResponse::error(e.to_string()))?;
-        if sha256_hex(&bytes) != record.bytes {
-            return Err(ToolResponse::error("PSX sequence object identity mismatch"));
-        }
+        let bytes = self.store_ref()?.read_object(&record.bytes)?;
         let file = crate::psx_seq::parse(&bytes, record.container)
             .map_err(|e| located(&e, record.range.offset))?;
         Ok((file, bytes, record))
@@ -424,6 +424,7 @@ impl Service {
             max_seconds: input.max_seconds,
             tail_seconds: input.tail_seconds,
             overflow: input.voice_overflow,
+            vag_readings: input.vag_readings.clone(),
         };
         let mut rendered = crate::spu_sequence::render(seq, &vab, &options).map_err(|e| match e.event {
             Some((event, offset)) => {

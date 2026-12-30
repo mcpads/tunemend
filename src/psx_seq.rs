@@ -7,6 +7,7 @@
 //! Multi-byte header fields are big-endian.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 pub const MAGIC: &[u8; 4] = b"pQES";
 /// SEQ header bytes before the score data.
@@ -206,6 +207,10 @@ fn be32(b: &[u8], at: usize) -> u32 {
 
 /// Most container members listed by discovery.
 const DISCOVERY_LISTED: usize = 64;
+/// Events discovery reads over all members of one container, or one per byte
+/// when that is more. Header bytes can also be score data, so each candidate
+/// may lead through the same bytes again; separate members never use it up.
+const DISCOVERY_EVENTS: usize = 4 * MAX_EVENTS;
 
 /// What load_instrument_source reports for SEQ/SEP bytes: the whole file, or
 /// pQES headers inside a container that parse as a sequence.
@@ -232,12 +237,22 @@ pub fn discovery_hint(bytes: &[u8]) -> Option<Value> {
         return Some(hint);
     }
     let (mut found, mut count, mut at) = (Vec::new(), 0usize, 1usize);
+    let events = DISCOVERY_EVENTS.max(bytes.len());
+    let mut budget = events;
+    let mut stopped = None;
     while let Some(i) = bytes
         .get(at..)
         .and_then(|rest| rest.windows(4).position(|w| w == MAGIC))
     {
         let offset = at + i;
-        match parse(&bytes[offset..], Container::Detect) {
+        let (limit, mut read) = (budget.min(MAX_EVENTS), 0usize);
+        let parsed = parse_within(&bytes[offset..], Container::Detect, limit, &mut read);
+        budget = budget.saturating_sub(read);
+        match parsed {
+            Err(_) if read > limit && limit < MAX_EVENTS => {
+                stopped = Some(offset);
+                break;
+            }
             Ok(file) => {
                 count += 1;
                 let mut row = member(&file);
@@ -250,15 +265,31 @@ pub fn discovery_hint(bytes: &[u8]) -> Option<Value> {
             Err(_) => at = offset + 4,
         }
     }
-    (count > 0).then(|| {
-        json!({"format": "psx_sequences_inside", "load_with": "load_psx_sequence", "count": count,
+    (count > 0 || stopped.is_some()).then(|| {
+        let mut hint = json!({"format": "psx_sequences_inside", "load_with": "load_psx_sequence", "count": count,
             "first": found, "truncated": count > DISCOVERY_LISTED,
-            "note": "pQES sequences inside this container; pass each as {\"sequence\": {\"source\": <this>, \"offset\": offset, \"length\": bytes}}"})
+            "note": "pQES sequences inside this container; pass each as {\"sequence\": {\"source\": <this>, \"offset\": offset, \"length\": bytes}}"});
+        if let Some(offset) = stopped {
+            hint["scan_stopped"] = json!({"offset": offset, "events_read": events,
+                "note": "discovery stopped reading pQES candidates here, so sequences at or after this offset are not listed; load a known one by its offset and length"});
+        }
+        hint
     })
 }
 
 /// Parses a SEQ or SEP file.
 pub fn parse(bytes: &[u8], container: Container) -> Result<SeqFile, SeqError> {
+    parse_within(bytes, container, MAX_EVENTS, &mut 0)
+}
+
+/// [`parse`] with at most `max_events` events; `events_total` counts those
+/// read, also when the file refuses.
+fn parse_within(
+    bytes: &[u8],
+    container: Container,
+    max_events: usize,
+    events_total: &mut usize,
+) -> Result<SeqFile, SeqError> {
     if bytes.len() < 8 {
         return Err(error(
             bytes.len(),
@@ -293,7 +324,6 @@ pub fn parse(bytes: &[u8], container: Container) -> Result<SeqFile, SeqError> {
         },
         other => other,
     };
-    let mut events_total = 0usize;
     match container {
         Container::Seq => {
             if bytes.len() < SEQ_HEADER_BYTES {
@@ -313,7 +343,7 @@ pub fn parse(bytes: &[u8], container: Container) -> Result<SeqFile, SeqError> {
                 score_start: SEQ_HEADER_BYTES,
                 end: 0,
             };
-            let sequence = parse_score(bytes, &mut header, bytes.len(), &mut events_total)?;
+            let sequence = parse_score(bytes, &mut header, bytes.len(), max_events, events_total)?;
             let end = sequence.header.end;
             Ok(SeqFile {
                 container,
@@ -383,8 +413,8 @@ pub fn parse(bytes: &[u8], container: Container) -> Result<SeqFile, SeqError> {
                     score_start,
                     end: 0,
                 };
-                let mut sequence =
-                    parse_score(bytes, &mut header, limit, &mut events_total).map_err(located)?;
+                let mut sequence = parse_score(bytes, &mut header, limit, max_events, events_total)
+                    .map_err(located)?;
                 sequence.gap_after_end = limit - sequence.header.end;
                 sequences.push(sequence);
                 at = limit;
@@ -412,6 +442,7 @@ fn parse_score(
     bytes: &[u8],
     header: &mut Header,
     limit: usize,
+    max_events: usize,
     events_total: &mut usize,
 ) -> Result<Sequence, SeqError> {
     let mut pos = header.score_start;
@@ -564,10 +595,10 @@ fn parse_score(
             }
         };
         *events_total += 1;
-        if *events_total > MAX_EVENTS {
+        if *events_total > max_events {
             return Err(error(
                 offset,
-                format!("more than {MAX_EVENTS} events in one file"),
+                format!("more than {max_events} events in one file"),
             ));
         }
         let end = matches!(kind, Kind::End { .. });
@@ -657,6 +688,8 @@ fn interpret_controls(events: &[Event]) -> (Vec<(usize, Value)>, Vec<Loop>) {
     let mut lsb: [Option<u8>; 16] = [None; 16];
     let mut meanings = Vec::new();
     let mut loops: Vec<Loop> = Vec::new();
+    // Loops without an end yet, innermost last.
+    let mut open: Vec<usize> = Vec::new();
     for (i, e) in events.iter().enumerate() {
         let Kind::Control { controller, value } = e.kind else {
             continue;
@@ -668,6 +701,7 @@ fn interpret_controls(events: &[Event]) -> (Vec<(usize, Value)>, Vec<Loop>) {
                 lsb[ch] = None;
                 match value {
                     NRPN_LOOP_START => {
+                        open.push(loops.len());
                         loops.push(Loop {
                             start_event: i,
                             count: None,
@@ -676,8 +710,9 @@ fn interpret_controls(events: &[Event]) -> (Vec<(usize, Value)>, Vec<Loop>) {
                         });
                         json!({"nrpn": "loop_start", "count": "from the next data entry on this channel"})
                     }
-                    NRPN_LOOP_END => match loops.iter_mut().rev().find(|l| l.end_event.is_none()) {
-                        Some(l) => {
+                    NRPN_LOOP_END => match open.pop() {
+                        Some(index) => {
+                            let l = &mut loops[index];
                             l.end_event = Some(i);
                             json!({"nrpn": "loop_end", "start_event": l.start_event})
                         }
@@ -962,8 +997,8 @@ pub fn to_smf(seq: &Sequence, options: SmfOptions) -> Result<(Vec<u8>, Value), S
         24,
         8,
     ]);
-    let starts: Vec<usize> = seq.loops.iter().map(|l| l.start_event).collect();
-    let ends: Vec<usize> = seq.loops.iter().filter_map(|l| l.end_event).collect();
+    let starts: HashSet<usize> = seq.loops.iter().map(|l| l.start_event).collect();
+    let ends: HashSet<usize> = seq.loops.iter().filter_map(|l| l.end_event).collect();
     let mut mapping = Vec::with_capacity(seq.events.len());
     for (i, e) in seq.events.iter().enumerate() {
         let mut delta = e.delta;

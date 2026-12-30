@@ -65,12 +65,8 @@ impl Service {
                     "source is not loaded; call load_midi first",
                 )
             })?;
-        let bytes = std::fs::read(store.object_path(&record.sha256))
-            .map_err(|e| ToolResponse::error(e.to_string()))?;
-        if record.sha256 != source
-            || bytes.len() != record.bytes
-            || sha256_hex(&bytes) != record.sha256
-        {
+        let bytes = store.read_object(&record.sha256)?;
+        if record.sha256 != source || bytes.len() != record.bytes {
             return Err(ToolResponse::refused(
                 Code::UnsupportedMidi,
                 "/source",

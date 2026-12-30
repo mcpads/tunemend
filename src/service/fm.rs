@@ -77,11 +77,7 @@ impl Service {
         if sha256_hex(&serde_json::to_vec(&record).expect("serializes")) != id {
             return Err(ToolResponse::error("FM bank identity mismatch"));
         }
-        let bytes = std::fs::read(store.object_path(&record.asset))
-            .map_err(|e| ToolResponse::error(e.to_string()))?;
-        if sha256_hex(&bytes) != record.asset {
-            return Err(ToolResponse::error("FM container identity mismatch"));
-        }
+        let bytes = store.read_object(&record.asset)?;
         let bank = FmBank::new(bytes, record.layout.clone(), record.chip).map_err(refused)?;
         Ok((bank, record))
     }

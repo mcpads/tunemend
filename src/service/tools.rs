@@ -88,7 +88,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         definition::<CheckProjectInput>(
             "check_project",
             true,
-            "Check declared constraints and report located violations and unchecked items. Profiles describe limits, not device playback.",
+            "Review a revision before presenting it: holes, clashes, unset or silent voices, with measure_audio also voice loudness and overload. With a profile, check declared constraints and report located violations and unchecked items. Findings are advice; profiles describe limits, not device playback.",
         ),
         definition::<CompareInput>(
             "compare_revisions",
@@ -104,6 +104,11 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             "render_batch",
             false,
             "Render mixdowns and stems by span or section. Read sum_check for summation limits and each render's levels and the warnings for samples beyond full scale; tail=cut removes decay tails. regenerate_renders restores missing audio with hash checks.",
+        ),
+        definition::<DiscardRenderAudioInput>(
+            "discard_render_audio",
+            false,
+            "Free disk space: delete the WAVs of renders that were never presented or marked, after rendering each again to check that render_batch regenerate_renders can restore it. Records stay. Ask the person before discarding work they may want to hear.",
         ),
         definition::<MeasureAudioInput>(
             "measure_audio",
@@ -133,7 +138,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         definition::<ExportProjectInput>(
             "export_project",
             false,
-            "Deliver MIDI, an editable bundle, reports and selected WAVs to a new folder. render_records=delivered keeps selected render records; named_copies adds readable filenames. Review history must retain its referenced renders.",
+            "Deliver MIDI, an editable bundle, reports and selected WAVs to a new or empty folder. render_records=delivered keeps selected render records. named_copies adds readable filenames. Retain renders referenced by review history. After interruption retry the same job and folder unchanged.",
         ),
         definition::<PrepareSampleInput>(
             "prepare_sample",
@@ -253,7 +258,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         definition::<InspectVgmInput>(
             "inspect_vgm",
             true,
-            "Inspect retained VGM headers, commands, chip/channel usage and loops. Reports other chips and malformed offsets. Decompress VGZ first.",
+            "Inspect retained VGM headers, commands, chip/channel usage and loops. Reports other chips and malformed offsets. Reads VGZ files too.",
         ),
         definition::<RenderPsgInput>(
             "render_psg",
@@ -494,7 +499,14 @@ pub struct CheckProjectInput {
     pub project: String,
     #[serde(default)]
     pub revision: Option<String>,
-    pub profile: ProfileChoice,
+    /// Limits to check. Omit to get only the review of the music.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ProfileChoice>,
+    /// Also render every voice alone and the whole mix, and report each
+    /// voice's loudness, voices too quiet to hear, silent stretches and
+    /// overload. Takes seconds for a long piece; nothing is stored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub measure_audio: bool,
     /// Replaces the profile's `reserved_for_effects`: notes kept free for
     /// sound effects, such as 2 with `snes-dsp-voices` to leave 6 S-DSP
     /// voices for the music. Applies to music timebases.
@@ -560,6 +572,10 @@ pub struct RenderPreviewInput {
     /// Default 44100.
     #[serde(default)]
     pub sample_rate: Option<u32>,
+    /// Built-in sounds for voices without a chip instrument. Default
+    /// `game-instruments`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_source: Option<crate::soundfont::SoundSource>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -662,7 +678,8 @@ pub struct ExportProjectInput {
     pub project: String,
     #[serde(default)]
     pub revision: Option<String>,
-    /// New or empty folder relative to the workspace, such as `out/village`.
+    /// New or empty folder, such as `out/village`: relative to the workspace,
+    /// or absolute to deliver elsewhere.
     pub destination: String,
     /// Track and channel per voice; defaults to imported assignments, then
     /// one channel per voice in order, skipping channel 10.
@@ -746,8 +763,10 @@ impl RenderRecords {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RenderAudio {
+    /// Every render; refuses while one has no audio.
     #[default]
     All,
+    /// Renders shown to the person.
     Presented,
     None,
     /// Exactly the renders in `render_ids`.

@@ -22,7 +22,10 @@ The main tools cover creation, inspection, edits, checks, preview, review and de
 Specialist work uses `midi`, `project`, `audio`, `feedback`, `sample`, `sound`,
 `target` or `observation`. Call a group with `{"operation":"describe"}` for
 its operations; add `"select":"<operation>"` for one argument schema. Execute
-with `{"operation":"<operation>","arguments":{...}}`.
+with `{"operation":"<operation>","arguments":{...}}`. The fields of mixer,
+effect, chip instrument and clip settings come from `project` with
+`{"operation":"describe","select":"Processor"}` (or `Mix`, `VoiceInstrument`,
+`AudioClip`, `ClipUpdate`).
 
 Reference pages name these operations, not additional MCP buttons. MIDI operations
 use `midi`; native banks, VGM, DS and ADX use `sound`. Request capability sections
@@ -34,9 +37,9 @@ For a supplied MIDI, retain it with `load_midi` before importing an editable pro
 ## Make, hear, revise
 
 1. Build a complete phrase or cue. Set the playback boundary and loop deliberately. Scope edits to the requested parts and apply protections to anything that must remain unchanged.
-2. Check the intended constraints. Use the consumer's profile for a named target; otherwise describe your own limits as an arrangement sanity check.
-3. Render and measure the candidate. For looping BGM, include the return to the start. Listen if the host supports it; otherwise state that your assessment uses structure and measurements.
-4. Present the review URL and its guidance. Keep the MCP connection alive while the person listens. They can mark the audio, send the marks, and ask you to review them in conversation.
+2. Run `check_project` with `measure_audio: true`. Correct each finding, or know why the music means it: holes, clashes, voices nobody will hear, unset instruments. Then check the intended constraints. Use the consumer's profile for a named target; otherwise describe your own limits as an arrangement sanity check.
+3. Render and measure the candidate. For looping BGM, include the return to the start. State which checks you ran. Continue delivery without waiting for a listening verdict unless the person requests a review first.
+4. When sharing a preview, give the review URL and its guidance. Keep the MCP connection alive during review. The person can send marks or a comment and ask you to review them in conversation. Read delivered feedback only.
 5. Read feedback, investigate a cause, and revise within scope. Store conversational feedback verbatim. Compare the previous and revised versions and present the result; only the person can confirm that their concern is resolved.
 6. Deliver useful audio, MIDI and an editable bundle. Check the export report and explain any requested behavior that the delivered format cannot carry.
 

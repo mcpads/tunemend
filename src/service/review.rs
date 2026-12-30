@@ -2,6 +2,29 @@
 
 use super::*;
 
+/// A version names exactly the draft shown in the page. It travels on the
+/// review connection only. Existing projects and bundles need no migration.
+fn draft_version(draft: Option<&Feedback>) -> String {
+    match draft {
+        Some(draft) => sha256_hex(&serde_json::to_vec(draft).expect("a draft serializes")),
+        None => "empty".into(),
+    }
+}
+
+fn draft_state(draft: Option<&Feedback>) -> Value {
+    json!({"draft": draft, "draft_version": draft_version(draft)})
+}
+
+fn draft_changed(current: Option<&Feedback>) -> ToolResponse {
+    let mut response = ToolResponse::refused(
+        Code::DraftChanged,
+        "/draft_version",
+        "The saved draft has changed. Choose which draft to keep.",
+    );
+    response.result = draft_state(current);
+    response
+}
+
 /// Rendered audio, the chip-instrument and clip reports, and the instruments used.
 pub(super) type RevisionAudio = (
     crate::render::RenderedAudio,
@@ -73,7 +96,7 @@ impl Service {
             &bytes,
             sequence,
             &input.layout,
-            &reference_soundfont(),
+            input.sound_source.unwrap_or_default().font(),
             input.sample_rate.unwrap_or(DEFAULT_SAMPLE_RATE),
         ) {
             Ok(rendered) => rendered,
@@ -116,7 +139,7 @@ impl Service {
             "sample_rate": audio.sample_rate, "content_samples": audio.content_samples,
             "length_samples": audio.left.len(), "tail_truncated": audio.tail_truncated,
             "format": "float32", "sample_peak": peak, "samples_over_full_scale": over_full_scale,
-            "clamped_samples": 0, "sound_source": REFERENCE_SOUND_SOURCE,
+            "clamped_samples": 0, "sound_source": input.sound_source.unwrap_or_default().name(),
             "playback": "single MIDI receiver; equal-tick events in track order; stacked key releases end the earliest held instance of that channel and key; excerpt preroll from zero",
             "transport_end": "release held notes and pedals at the selected end; decay up to 3 seconds",
             "source_modified": false, "editable_projection_required": false,
@@ -184,8 +207,14 @@ impl Service {
         let Some(wav) = kept else {
             return done(response);
         };
-        let mut record =
-            self.keep_source_render(source, sequence, input.layout, &rendered, &wav)?;
+        let mut record = self.keep_source_render(
+            source,
+            sequence,
+            input.layout,
+            &rendered,
+            input.sound_source.unwrap_or_default(),
+            &wav,
+        )?;
         record.gain_db = input.gain_db;
         record.lead_in_samples = lead_in.map(|(_, samples)| samples);
         response.summary = format!("{}; kept as {} for listening", response.summary, record.id);
@@ -220,6 +249,7 @@ impl Service {
         response.result["url"] = json!(url);
     }
     /// The preview audio of a revision in a layout, as render_preview makes it.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn revision_audio(
         &mut self,
         info: &ProjectInfo,
@@ -228,6 +258,7 @@ impl Service {
         voices: Option<&[String]>,
         sample_rate: u32,
         capture: Option<&crate::render::StemCapture>,
+        sound_source: SoundSource,
     ) -> Result<RevisionAudio, ToolResponse> {
         let composition = &revision.composition;
         let instruments = self.chip_instruments(&composition.mix, voices, "/mix")?;
@@ -263,7 +294,7 @@ impl Service {
                 &bytes,
                 layout,
                 voices,
-                &reference_soundfont(),
+                sound_source.font(),
                 sample_rate,
                 &composition.mix,
                 &instruments,
@@ -276,7 +307,7 @@ impl Service {
                 composition,
                 layout,
                 voices,
-                &reference_soundfont(),
+                sound_source.font(),
                 sample_rate,
                 &instruments,
                 &clips,
@@ -367,6 +398,7 @@ impl Service {
                 "sample rate must be 16000–192000",
             ));
         }
+        let sound_source = input.sound_source.unwrap_or_default();
         let (audio, reports, instruments) = match self.revision_audio(
             &info,
             &revision,
@@ -374,6 +406,7 @@ impl Service {
             input.voices.as_deref(),
             sample_rate,
             None,
+            sound_source,
         ) {
             Ok(rendered) => rendered,
             Err(response) => return done(response),
@@ -387,7 +420,7 @@ impl Service {
             revision: revision.id.clone(),
             layout: input.layout,
             voices: input.voices,
-            sound_source: REFERENCE_SOUND_SOURCE.into(),
+            sound_source: sound_source.name().into(),
             played_by: played_by(composition, &instruments, &reports.clips),
             sample_rate,
             length_samples: audio.left.len() as u64,
@@ -406,7 +439,7 @@ impl Service {
         let content = content_seconds(info.timebase, composition, &input.layout);
         let total_seconds = audio.left.len() as f64 / f64::from(sample_rate);
         let mut timing = json!({"content_seconds": rational_seconds(content), "total_seconds": total_seconds,
-            "tail_seconds": total_seconds - rational_seconds(content), "tail_truncated": audio.tail_truncated,
+            "tail_seconds": (total_seconds - rational_seconds(content)).max(0.0), "tail_truncated": audio.tail_truncated,
             "max_tail_seconds": MAX_TAIL_SECONDS});
         add_loop_timing(&mut timing, info.timebase, composition, &input.layout);
         let path = store.object_path(&object);
@@ -429,8 +462,12 @@ impl Service {
             summary,
             json!({"render": render, "timing": timing, "levels": levels, "limits": render_limits(!instruments.is_empty(), !composition.mix.clips.is_empty())}),
         );
-        if let Some(warning) = warning {
-            response.result["warnings"] = json!([warning]);
+        let warnings: Vec<Value> = warning
+            .into_iter()
+            .chain(super::batch::cut_notes_warning(audio.cut_notes, "/render"))
+            .collect();
+        if !warnings.is_empty() {
+            response.result["warnings"] = json!(warnings);
         }
         if !composition.mix.is_empty() {
             response.result["mix"] = json!({"applied": true, "voices_heard": composition.voices.iter()
@@ -515,11 +552,21 @@ impl Service {
                     });
                 }
                 Some(render) => {
-                    let path = self.store_ref()?.object_path(&render.object);
-                    if let Some(mut warning) = std::fs::read(path)
-                        .ok()
-                        .and_then(|wav| source_review::full_scale_use(&wav))
-                    {
+                    let wav = self.store_ref()?.read_object(&render.object).map_err(|e| {
+                        let mut refusal = ToolResponse::error(format!(
+                            "the audio of `{}` cannot be presented: {e}",
+                            item.render
+                        ));
+                        if render.source.is_none() {
+                            refusal.summary.push_str(
+                                ". Restore it with render_batch regenerate_renders, or present another render",
+                            );
+                        }
+                        refusal
+                    })?;
+                    let (waveform, warning) = source_review::review_envelope(&wav);
+                    self.waveforms.insert(render.object, waveform);
+                    if let Some(mut warning) = warning {
                         warning["render"] = json!(item.render);
                         warning["remedy"] = json!(match render.source {
                             Some(_) =>
@@ -544,7 +591,12 @@ impl Service {
                 format!("the latest presentation is {latest:?}, not `{expected}`"),
             ));
         }
-        let id = format!("review-{}", presentations.len() + 1);
+        let id = format!(
+            "review-{}",
+            self.store_ref()?
+                .reader()
+                .next_document_number(&owner, "presentation", "review-")?
+        );
         let presentation = Presentation {
             id: id.clone(),
             title: input.title,
@@ -556,7 +608,7 @@ impl Service {
             "presentation stored",
             json!({
                 "presentation": presentation,
-                "guidance_for_person": "Listen, mark moments or ranges that sound wrong, then choose Send to AI. Comments are optional.",
+                "guidance_for_person": "Mark a moment, drag across a passage or leave a comment. Choose Send to AI, wait for Sent, then ask me to review it in the conversation.",
             }),
         );
         if !warnings.is_empty() {
@@ -686,6 +738,27 @@ impl Service {
                 "there is nothing to deliver yet",
             ));
         }
+        self.check_feedback_marks(project, &feedback)?;
+        let delivered: Vec<Feedback> = self.store_ref()?.reader().documents(project, "feedback")?;
+        let sequence = delivered.len() as u64 + 1;
+        feedback.id = format!("feedback-{sequence}");
+        feedback.state = FeedbackState::Delivered { sequence };
+        let response = ToolResponse::ok(
+            format!("{} delivered", feedback.id),
+            json!({"feedback": feedback}),
+        );
+        let project = project.to_owned();
+        commit(response, move |writer| {
+            writer.insert_document(&project, "feedback", &feedback.id, &feedback)
+        })
+    }
+    // A saved draft must be displayable after reload and portable in a bundle.
+    // Validate its targets with the same rules as a delivered observation.
+    fn check_feedback_marks(
+        &mut self,
+        project: &str,
+        feedback: &Feedback,
+    ) -> Result<(), ToolResponse> {
         let presentation = match &feedback.presentation {
             Some(id) => Some(
                 self.store_ref()?
@@ -703,14 +776,14 @@ impl Service {
         };
         for (i, mark) in feedback.marks.iter().enumerate() {
             let Some(record) = self.listened_render(project, &mark.render)? else {
-                return done(ToolResponse::refused(
+                return Err(ToolResponse::refused(
                     Code::UnknownReference,
                     &format!("/marks/{i}/render"),
                     format!("render `{}` does not exist", mark.render),
                 ));
             };
             if record.source.is_some() && mark.voice.is_some() {
-                return done(ToolResponse::refused(
+                return Err(ToolResponse::refused(
                     Code::InvalidRange,
                     &format!("/marks/{i}/voice"),
                     "source renders have no voices; describe the part in text instead",
@@ -720,7 +793,7 @@ impl Service {
                 .as_ref()
                 .is_some_and(|p| !p.renders.iter().any(|r| r.render == mark.render))
             {
-                return done(ToolResponse::refused(
+                return Err(ToolResponse::refused(
                     Code::UnknownReference,
                     &format!("/marks/{i}/render"),
                     "the render is not part of the presentation",
@@ -732,7 +805,7 @@ impl Service {
                     .end_sample
                     .is_some_and(|e| e <= mark.start_sample || e > length)
             {
-                return done(ToolResponse::refused(
+                return Err(ToolResponse::refused(
                     Code::MarkOutsideRender,
                     &format!("/marks/{i}"),
                     format!(
@@ -743,19 +816,9 @@ impl Service {
                 ));
             }
         }
-        let delivered: Vec<Feedback> = self.store_ref()?.reader().documents(project, "feedback")?;
-        let sequence = delivered.len() as u64 + 1;
-        feedback.id = format!("feedback-{sequence}");
-        feedback.state = FeedbackState::Delivered { sequence };
-        let response = ToolResponse::ok(
-            format!("{} delivered", feedback.id),
-            json!({"feedback": feedback}),
-        );
-        let project = project.to_owned();
-        commit(response, move |writer| {
-            writer.insert_document(&project, "feedback", &feedback.id, &feedback)
-        })
+        Ok(())
     }
+
     /// Saves the person's unfinished marks for a presentation.
     pub fn save_draft(
         &mut self,
@@ -764,20 +827,20 @@ impl Service {
         marks: Vec<Mark>,
         text: Option<String>,
     ) -> ToolResponse {
+        self.save_draft_if_current(project, presentation, marks, text, None)
+    }
+
+    pub(crate) fn save_draft_if_current(
+        &mut self,
+        project: &str,
+        presentation: &str,
+        marks: Vec<Mark>,
+        text: Option<String>,
+        expected: Option<&str>,
+    ) -> ToolResponse {
         let result: Result<ToolResponse, ToolResponse> = (|| {
+            let _changes = Store::lock_changes(&self.workspace, CHANGE_WAIT)?;
             self.check_review_owner(project)?;
-            let store = self.store_ref()?;
-            if store
-                .reader()
-                .document::<Presentation>(project, "presentation", presentation)?
-                .is_none()
-            {
-                return Ok(ToolResponse::refused(
-                    Code::UnknownReference,
-                    "/presentation",
-                    "unknown presentation",
-                ));
-            }
             let draft = Feedback {
                 id: format!("draft-{presentation}"),
                 presentation: Some(presentation.into()),
@@ -785,18 +848,47 @@ impl Service {
                 marks,
                 text,
             };
-            store.write(|writer| writer.put_document(project, DRAFTS, &draft.id, &draft))?;
-            Ok(ToolResponse::ok("draft saved", json!({"draft": draft})))
+            self.check_feedback_marks(project, &draft)?;
+            Ok(self.store_ref()?.write(|writer| {
+                let current = writer.document::<Feedback>(project, DRAFTS, &draft.id)?;
+                // A lost save response can be retried even if the first write landed.
+                if current.as_ref() != Some(&draft) {
+                    if expected.is_some_and(|v| v != draft_version(current.as_ref())) {
+                        return Ok(draft_changed(current.as_ref()));
+                    }
+                    writer.put_document(project, DRAFTS, &draft.id, &draft)?;
+                }
+                Ok(ToolResponse::ok("draft saved", draft_state(Some(&draft))))
+            })?)
         })();
         result.unwrap_or_else(|response| response)
     }
-    pub fn draft(&mut self, project: &str, presentation: &str) -> Option<Feedback> {
-        let store = self.store_mut(false).ok()?;
-        store
+
+    fn read_draft(
+        &mut self,
+        project: &str,
+        presentation: &str,
+    ) -> Result<Option<Feedback>, StoreError> {
+        self.store_mut(false)?
             .reader()
             .document(project, DRAFTS, &format!("draft-{presentation}"))
-            .ok()?
     }
+
+    pub fn draft(&mut self, project: &str, presentation: &str) -> Option<Feedback> {
+        self.read_draft(project, presentation).ok().flatten()
+    }
+
+    pub(crate) fn screen_state(
+        &mut self,
+        project: &str,
+        presentation: &str,
+    ) -> Result<Value, ToolResponse> {
+        let page = self.review_page(project, presentation)?;
+        let mut state = draft_state(self.read_draft(project, presentation)?.as_ref());
+        state["page"] = page;
+        Ok(state)
+    }
+
     /// Delivers the saved draft of a presentation. `delivery_id` makes a
     /// repeated click or network retry return the first delivery.
     pub fn deliver_draft(
@@ -805,8 +897,26 @@ impl Service {
         presentation: &str,
         delivery_id: &str,
     ) -> ToolResponse {
+        self.deliver_draft_if_current(project, presentation, delivery_id, None)
+    }
+
+    pub(crate) fn deliver_draft_if_current(
+        &mut self,
+        project: &str,
+        presentation: &str,
+        delivery_id: &str,
+        expected: Option<&str>,
+    ) -> ToolResponse {
         let job_id = format!("screen-delivery-{delivery_id}");
-        let request_hash = sha256_hex(format!("{project}/{presentation}").as_bytes());
+        let request_hash = match expected {
+            Some(version) => sha256_hex(
+                json!([project, presentation, version])
+                    .to_string()
+                    .as_bytes(),
+            ),
+            // Preserve retries from pages open before versioned saves.
+            None => sha256_hex(format!("{project}/{presentation}").as_bytes()),
+        };
         if let Some(replay) = self.replay("deliver_draft", &job_id, &[&request_hash]) {
             return replay;
         }
@@ -817,36 +927,45 @@ impl Service {
         if let Some(replay) = self.replay("deliver_draft", &job_id, &[&request_hash]) {
             return replay;
         }
-        let Some(draft) = self.draft(project, presentation) else {
+        let current = match self.read_draft(project, presentation) {
+            Ok(draft) => draft,
+            Err(error) => return error.into(),
+        };
+        if expected.is_some_and(|v| v != draft_version(current.as_ref())) {
+            return draft_changed(current.as_ref());
+        }
+        let Some(draft) = current else {
             return ToolResponse::refused(
                 Code::EmptyDeliveredFeedback,
                 "",
                 "there is nothing to deliver yet",
             );
         };
-        let (mut response, pending) = match self.deliver(project, draft) {
+        let (mut response, pending) = match self.deliver(project, draft.clone()) {
             Ok(handled) => handled,
             Err(response) => (response, None),
         };
         response.job_id = Some(job_id.clone());
-        let Some(pending) = pending else {
+        let Some(Pending::Write(pending)) = pending else {
             return response;
         };
+        response.result["draft_version"] = json!(draft_version(None));
         let record = serde_json::to_value(&response).expect("serializes");
-        let draft_id = format!("draft-{presentation}");
-        let project = project.to_owned();
         let committed = self.store_mut(false).and_then(|store| {
             store.write(|writer| {
                 refuse_recorded_job(writer, &job_id)?;
+                // Older writers can save without taking the workspace lock.
+                let current = writer.document::<Feedback>(project, DRAFTS, &draft.id)?;
+                if current.as_ref() != Some(&draft) {
+                    return Ok(draft_changed(current.as_ref()));
+                }
                 pending(writer)?;
-                writer.delete_document(&project, DRAFTS, &draft_id)?;
-                writer.record_job(&job_id, "deliver_draft", &request_hash, &record)
+                writer.delete_document(project, DRAFTS, &draft.id)?;
+                writer.record_job(&job_id, "deliver_draft", &request_hash, &record)?;
+                Ok(response)
             })
         });
-        match committed {
-            Ok(()) => response,
-            Err(error) => ToolResponse::error(error.0),
-        }
+        committed.unwrap_or_else(Into::into)
     }
     /// Presentation, its renders and audio paths for the listening screen.
     pub fn review_page(
@@ -876,6 +995,14 @@ impl Service {
                 continue;
             };
             let revision = reader.revision(project, &record.render.revision)?;
+            let repeat = revision.as_ref().and_then(|r| {
+                crate::render::repeated_samples(
+                    info.timebase,
+                    &r.composition,
+                    &record.render.layout,
+                    record.render.sample_rate,
+                )
+            });
             let voices: Vec<Value> = revision
                 .map(|r| {
                     r.composition
@@ -886,19 +1013,58 @@ impl Service {
                 })
                 .unwrap_or_default();
             items.push(json!({"render": item.render, "label": item.label, "sample_rate": record.render.sample_rate,
-                "length_samples": record.render.length_samples, "object": record.object, "voices": voices}));
+                "length_samples": record.render.length_samples, "object": record.object, "voices": voices, "repeat_samples": repeat}));
         }
         let latest: Vec<Presentation> = reader.documents(project, "presentation")?;
-        let is_latest = latest.last().is_some_and(|p| p.id == presentation.id);
+        let latest = latest.last().map(|p| p.id.clone());
+        self.add_review_audio(&mut items);
         Ok(
             json!({"project": project, "kind": match info.timebase { Timebase::Music { .. } => "music", Timebase::Effect => "effect" },
-            "presentation": presentation.id, "title": presentation.title, "items": items, "is_latest": is_latest}),
+            "presentation": presentation.id, "title": presentation.title, "items": items,
+            "is_latest": latest.as_ref() == Some(&presentation.id), "latest": latest}),
         )
     }
-    pub fn object_file(&mut self, hash: &str) -> Option<PathBuf> {
-        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
+
+    /// Reuse the display data from presentation when available. A standalone
+    /// server rebuilds it once per WAV. Only comparisons need loudness.
+    pub(super) fn add_review_audio(&mut self, items: &mut [Value]) {
+        use crate::measure::{loudness, wav};
+        let compare = items.len() >= 2;
+        for item in items {
+            let Some(object) = item["object"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            let measure = compare && !self.loudness.contains_key(&object);
+            if measure || !self.waveforms.contains_key(&object) {
+                // An unreadable file may be restored later, so it is not remembered.
+                let bytes = self
+                    .store_ref()
+                    .ok()
+                    .and_then(|store| store.read_object(&object).ok());
+                let Some(bytes) = bytes else {
+                    continue;
+                };
+                self.waveforms
+                    .entry(object.clone())
+                    .or_insert_with(|| source_review::review_envelope(&bytes).0);
+                if measure {
+                    let measured = (|| {
+                        let format = wav::read_header(&bytes).ok()?;
+                        let channels = wav::decode(&bytes, &format, 0, format.frames).ok()?;
+                        let channels: Vec<&[f32]> = channels.iter().map(Vec::as_slice).collect();
+                        let weights = loudness::channel_weights(channels.len());
+                        loudness::measure(&channels, &weights, format.sample_rate).integrated
+                    })();
+                    self.loudness.insert(object.clone(), measured);
+                }
+            }
+            item["waveform"] = json!(self.waveforms[&object]);
+            if compare {
+                item["loudness_lufs"] = json!(self.loudness[&object].filter(|l| l.is_finite()));
+            }
         }
+    }
+    pub fn object_file(&mut self, hash: &str) -> Option<PathBuf> {
         let store = self.store_mut(false).ok()?;
         let path = store.object_path(hash);
         path.is_file().then_some(path)
@@ -917,6 +1083,9 @@ pub(super) fn layout_problem(
         {
             Some("only a composition with a loop can repeat")
         }
+        RenderLayout::Loop if composition.playback.loop_start.is_none() => {
+            Some("only a composition with a loop has a loop region")
+        }
         RenderLayout::Excerpt { start, end } if start >= end || end > composition.playback.end => {
             Some("an excerpt is a non-empty range within the playback end")
         }
@@ -929,14 +1098,12 @@ pub(super) fn layout_problem(
 pub(super) fn render_limits(instruments: bool, clips: bool) -> &'static str {
     match (instruments, clips) {
         (_, true) => {
-            "voices use reference waveforms unless an instrument plays them; audio clips play their retained WAV sources through their voices' strips"
+            "voices use the built-in sound source unless an instrument plays them; audio clips play their retained WAV sources through their voices' strips"
         }
         (true, false) => {
-            "voices without an instrument use reference waveforms; instrument voices use Tunemend's chip models, not the game's sound driver or hardware audio"
+            "voices without an instrument use the built-in sound source; instrument voices use Tunemend's chip models, not the game's sound driver or hardware audio"
         }
-        (false, false) => {
-            "reference waveforms show structure and timing, not the target chip's sound"
-        }
+        (false, false) => "the built-in sound source shows the music, not the target chip's sound",
     }
 }
 
@@ -972,6 +1139,7 @@ pub(super) fn layout_label(layout: &RenderLayout) -> String {
         RenderLayout::Full { loop_passes: 1 } => "whole piece".into(),
         RenderLayout::Full { loop_passes } => format!("whole piece with {loop_passes} loop passes"),
         RenderLayout::Excerpt { start, end } => format!("excerpt {start}–{end}"),
+        RenderLayout::Loop => "seamless loop".into(),
     }
 }
 
@@ -1057,6 +1225,7 @@ pub(super) fn played_by(
         let source = match instrument {
             VoiceInstrument::SnesBrr(i) => i.bank.clone().or_else(|| i.plan.clone()),
             VoiceInstrument::Fm(i) => i.bank.clone(),
+            VoiceInstrument::Psg(_) => None,
         };
         out.push(crate::review::PlayedSource {
             voice: voice.clone(),

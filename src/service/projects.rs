@@ -289,6 +289,19 @@ impl Service {
             ));
         }
         check_project_id(&bundle.project.name)?;
+        if Store::exists(&self.workspace)
+            && self
+                .store_ref()?
+                .reader()
+                .project(&bundle.project.name)?
+                .is_some()
+        {
+            return done(ToolResponse::refused(
+                Code::DuplicateId,
+                "/project",
+                format!("project `{}` already exists here", bundle.project.name),
+            ));
+        }
         let parent = path.parent().unwrap_or(Path::new("."));
         let incoming = self.incoming_data(&bundle, &parent.join("objects"))?;
         if !incoming.records.is_empty() {
@@ -308,13 +321,6 @@ impl Service {
         let (audio, regenerated) = gathered?;
         let source_audio = self.incoming_source_reviews(&bundle, parent, input.missing_renders)?;
         let store = self.store_mut(true)?;
-        if store.reader().project(&bundle.project.name)?.is_some() {
-            return done(ToolResponse::refused(
-                Code::DuplicateId,
-                "/project",
-                format!("project `{}` already exists here", bundle.project.name),
-            ));
-        }
         let mut records = Vec::new();
         let mut without_audio = Vec::new();
         for (render, bytes) in audio {
@@ -362,6 +368,20 @@ impl Service {
                 "feedback": bundle.feedback.len()}),
         );
         let mut response = response;
+        if let Some(delivered) = bundle
+            .midi_exports
+            .last()
+            .map(|e| &e.revision)
+            .filter(|r| **r != bundle.project.head_revision)
+        {
+            response.summary.push_str(&format!(
+                "; the delivered MIDI is of {delivered}, not the head"
+            ));
+            response.result["delivered_revision"] = json!(delivered);
+            response.result["delivered_revision_note"] = json!(
+                "the bundle was exported from this revision while another was the head; set_head returns to it before editing"
+            );
+        }
         let registered = original.map(|source| (source.sha256.clone(), source.bytes.len()));
         if let Some((source, _)) = &registered {
             response.result["midi_source"] = json!({"source": source, "loaded": true,
@@ -523,10 +543,24 @@ impl Service {
             }
             MissingRenders::Regenerate => {}
         }
+        // A link must not bring a file from outside the bundle into the store.
+        let inside = folder.canonicalize().ok();
         let mut audio = Vec::new();
         let mut regenerated = Vec::new();
         for render in &bundle.renders {
             let file = file_of(render);
+            if let (Some(inside), Ok(real)) = (&inside, file.canonicalize())
+                && !real.starts_with(inside)
+            {
+                return Err(ToolResponse::refused(
+                    Code::InvalidRange,
+                    "/path",
+                    format!(
+                        "{} is a link out of the bundle's renders folder",
+                        file.display()
+                    ),
+                ));
+            }
             let bytes = match std::fs::read(&file) {
                 Ok(bytes) => bytes,
                 Err(_)
@@ -581,6 +615,25 @@ impl Service {
                         file.display()
                     ),
                 ));
+            }
+            // Without a recorded hash, at least the format and length must fit.
+            if render.sha256.is_none() {
+                let fits = crate::wav::parse(&bytes).is_ok_and(|wav| {
+                    wav.sample_rate == render.sample_rate
+                        && wav.frames as u64 == render.length_samples
+                });
+                if !fits {
+                    return Err(ToolResponse::refused(
+                        Code::RevisionContentMismatch,
+                        "/path",
+                        format!(
+                            "{} is not a WAV of {} frames at {} Hz as its record says",
+                            file.display(),
+                            render.length_samples,
+                            render.sample_rate
+                        ),
+                    ));
+                }
             }
             audio.push((render.clone(), Some(bytes)));
         }

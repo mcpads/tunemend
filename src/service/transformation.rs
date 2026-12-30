@@ -38,7 +38,7 @@ pub struct TransformVgmInput {
 
 impl Service {
     pub(super) fn transform_vgm(&mut self, input: TransformVgmInput) -> Handled {
-        let bytes = self.sound_source_bytes(&input.source)?;
+        let bytes = self.vgm_bytes(&input.source, "/source")?;
         let vgm = Vgm::parse(&bytes).map_err(|e| super::psg::located("/source", e))?;
         let vgm_name = input.vgm_name.as_deref().unwrap_or("transformed.vgm");
         let plain = !vgm_name.is_empty()
@@ -160,7 +160,13 @@ impl Service {
                 "report_sha256":report_hash,"operation":report["operation"]["kind"]}),
             ),
         };
-        let changes = report["changes"].as_array().cloned().unwrap_or_default();
+        let Value::Array(mut changes) = report["changes"].take() else {
+            return Err(ToolResponse::error(
+                "the transformation reported no change list",
+            ));
+        };
+        let changed_groups = changes.len();
+        changes.truncate(RESPONSE_CHANGES);
         let changed = report["commands"].clone();
         let summary = format!(
             "derived a new VGM source from {}: {} of {} commands unchanged; {} commands in {} changed group(s) replaced by {}; {} header field(s) changed; losses accepted: {}",
@@ -182,12 +188,11 @@ impl Service {
                     .join(", ")
             }
         );
-        report["changes"] = json!(&changes[..changes.len().min(RESPONSE_CHANGES)]);
         report["changes_note"] = json!(format!(
-            "first {} of {} changed command groups; transform.json lists all",
-            changes.len().min(RESPONSE_CHANGES),
+            "first {} of {changed_groups} changed command groups; transform.json lists all",
             changes.len()
         ));
+        report["changes"] = json!(changes);
         report["next"] = json!(
             "inspect_vgm reads the new source back; render_psg renders source and result, and compare_audio compares the two WAVs"
         );

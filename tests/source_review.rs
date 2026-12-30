@@ -193,6 +193,7 @@ fn source_renders_are_reviewed_delivered_and_resumed_without_a_revision() {
     let owner = format!("source:{source}");
     let page = service.review_page(&owner, "review-1").unwrap();
     assert_eq!(page["items"][0]["voices"], json!([]));
+    assert!(!page["items"][0]["waveform"].as_array().unwrap().is_empty());
     assert_eq!(
         page["items"][1]["length_samples"],
         excerpt["source_render"]["length_samples"]
@@ -430,18 +431,70 @@ fn the_listening_screen_serves_and_delivers_a_source_presentation() {
     ));
     assert!(page.contains("\"label\":\"Whole\""), "{page}");
     assert!(send(format!("GET /review/source:{source}/review-1 HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")).contains("Send to AI"));
-    let draft = r#"{"marks":[{"render":"source-render-1","start_sample":8000,"label":"A"}],"text":"too dry"}"#;
-    let saved = send(format!(
-        "PUT {api}/draft HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{draft}",
-        draft.len()
-    ));
-    assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
-    let body = r#"{"delivery_id":"once"}"#;
-    let delivered = send(format!(
-        "POST {api}/deliver HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    ));
-    assert!(delivered.contains("feedback-1"), "{delivered}");
+    let request = |method: &str, route: &str, body: Value| -> Value {
+        let body = body.to_string();
+        let response = send(format!(
+            "{method} {api}/{route} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let initial: Value = serde_json::from_str(page.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let mut draft = json!({"draft_version":initial["draft_version"],
+        "marks":[{"render":"source-render-1","start_sample":8000,"label":"A"}],"text":"too dry"});
+    let saved = request("PUT", "draft", draft.clone());
+    assert_eq!(saved["status"], "ok");
+    assert_eq!(
+        request("PUT", "draft", draft.clone()),
+        saved,
+        "lost save response"
+    );
+    let version = &saved["result"]["draft_version"];
+    assert!(version.is_string());
+    // Invalid edits cannot poison the saved draft or block a later export.
+    let invalid = request(
+        "PUT",
+        "draft",
+        json!({"draft_version": version,
+        "marks":[{"render":"source-render-1","start_sample":8000,"end_sample":7000}]}),
+    );
+    assert_eq!(invalid["diagnostics"][0]["code"], "mark_outside_render");
+    assert_eq!(invalid["diagnostics"][0]["location"], "/marks/0");
+    let body = json!({"delivery_id":"once", "draft_version":version});
+    let delivered = request("POST", "deliver", body.clone());
+    assert_eq!(delivered["result"]["feedback"]["id"], "feedback-1");
+
+    // A second listener on the same workspace has moved on to a new draft.
+    let owner = format!("source:{source}");
+    let mut other = Service::new(&root);
+    let later = other.save_draft(&owner, "review-1", vec![], Some("later".into()));
+    assert_eq!(later.status, Status::Ok);
+    draft["draft_version"] = version.clone();
+    for conflict in [
+        request("PUT", "draft", draft),
+        request(
+            "POST",
+            "deliver",
+            json!({"delivery_id":"twice","draft_version": version}),
+        ),
+    ] {
+        assert_eq!(conflict["diagnostics"][0]["code"], "draft_changed");
+        assert_eq!(conflict["result"]["draft"]["text"], "later");
+    }
+    let replay = request("POST", "deliver", body);
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["result"], delivered["result"]);
+    let wrong = request(
+        "POST",
+        "deliver",
+        json!({"delivery_id":"once",
+        "draft_version":later.result["draft_version"]}),
+    );
+    assert_eq!(wrong["diagnostics"][0]["code"], "job_conflict");
+    assert_eq!(
+        other.draft(&owner, "review-1").unwrap().text.as_deref(),
+        Some("later")
+    );
     let read = ok(
         &mut shared.lock().unwrap(),
         "read_feedback",
@@ -449,6 +502,9 @@ fn the_listening_screen_serves_and_delivers_a_source_presentation() {
     );
     assert_eq!(read["feedback"][0]["text"], "too dry");
     assert_eq!(read["feedback"][0]["marks"][0]["start"]["source_tick"], 480);
+    assert_eq!(read["feedback"].as_array().unwrap().len(), 1);
+    assert_eq!(read["undelivered_drafts"], 1);
+    drop(other);
     drop(runtime);
     drop(shared);
     std::fs::remove_dir_all(root).unwrap();

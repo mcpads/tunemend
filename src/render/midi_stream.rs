@@ -134,6 +134,7 @@ impl Mixdown {
             right,
             content_samples: content - crop as u64,
             tail_truncated,
+            cut_notes: synths.iter().map(Synthesizer::cut_notes).sum(),
             stems: Vec::new(),
             pre_master_mix: None,
         }

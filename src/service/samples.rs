@@ -518,11 +518,7 @@ impl Service {
         }
         let mut files = Vec::new();
         for (name, hash) in &record.files {
-            let bytes = std::fs::read(store.object_path(hash))
-                .map_err(|e| ToolResponse::error(e.to_string()))?;
-            if sha256_hex(&bytes) != *hash {
-                return Err(ToolResponse::error("sample object identity mismatch"));
-            }
+            let bytes = store.read_object(hash)?;
             if name != "codec.py" {
                 files.push((name.clone(), bytes));
             }

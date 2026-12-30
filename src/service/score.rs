@@ -382,8 +382,8 @@ impl Service {
                 "unknown target plan; call prepare_target",
             )
         })?;
-        let report = read(&store.object_path(&record.report))?;
-        if record.report != id || sha256_hex(&report) != id {
+        let report = store.read_object(&record.report)?;
+        if record.report != id {
             return Err(ToolResponse::error("target report identity mismatch"));
         }
         let value = serde_json::from_slice(&report)
@@ -504,12 +504,7 @@ impl Service {
         let store = self.store_ref()?;
         let mut files = Vec::new();
         for (name, hash) in objects {
-            let bytes = read(&store.object_path(&hash))?;
-            if sha256_hex(&bytes) != hash {
-                return Err(ToolResponse::error(format!(
-                    "stored {name} identity mismatch"
-                )));
-            }
+            let bytes = store.read_object(&hash)?;
             // Tool source snapshots remain private in the store; deliver target data and reports.
             if !name.ends_with(".py") {
                 files.push((name, hash, bytes));

@@ -5,7 +5,7 @@ use crate::ay::{Ay, AyConfig};
 use crate::gb_apu::{GbApu, GbConfig};
 use crate::huc6280::{Huc6280, PceConfig};
 use crate::nes_apu::{MemoryBlock, NesApu, NesConfig};
-use crate::psg::{PsgConfig, PsgPort, Rendered, TimedWrite};
+use crate::psg::{Effects, PsgConfig, PsgPort, Rendered, TimedWrite};
 use crate::wonderswan::{WonderSwan, WsConfig};
 use serde_json::{Value, json};
 
@@ -24,7 +24,7 @@ pub enum Target {
     StereoMask,
     /// A memory image (by index into the chip's block list) copied into the
     /// NES APU's DMC memory; the data byte is unused.
-    MemoryBlock(u16),
+    MemoryBlock(u32),
     /// One byte written to the WonderSwan's internal RAM at this address.
     Memory(u16),
 }
@@ -72,14 +72,15 @@ pub fn render_chip<C: Chip>(
     let per = u64::from(C::TICKS_PER_FRAME);
     let divisor = i64::from(C::TICKS_PER_FRAME) * C::OUTPUT_DIVISOR;
     let mut frames = Vec::with_capacity(end.saturating_sub(start) as usize);
-    let mut effects = Vec::with_capacity(writes.len());
+    let mut effects = Effects::default();
     let mut next = writes.iter().peekable();
     let mut peak = 0;
+    let mut clipped = 0;
     for frame in 0..end {
         let mut sum = [0i64; 2];
         for tick in frame * per..(frame + 1) * per {
             while let Some(write) = next.next_if(|w| w.tick == tick) {
-                effects.push(chip.apply(write.target, write.data));
+                effects.push(&chip.apply(write.target, write.data));
             }
             let out = chip.tick();
             sum[0] += i64::from(out[0]);
@@ -88,13 +89,17 @@ pub fn render_chip<C: Chip>(
         if frame >= start {
             let out = sum.map(|v| round_div(v, divisor));
             peak = peak.max(out[0].abs() as i32).max(out[1].abs() as i32);
-            frames.push(out.map(|v| v.clamp(-32768, 32767) as i16));
+            frames.push(out.map(|v| {
+                clipped += u64::from(i16::try_from(v).is_err());
+                v.clamp(-32768, 32767) as i16
+            }));
         }
     }
     Ok(Rendered {
         frames,
         effects,
         peak,
+        clipped,
         final_state: chip.state(),
     })
 }

@@ -10,7 +10,9 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::Value;
 use tokio::sync::OnceCell;
 use tunemend::review_server::{self, SERVER_FILE, SharedService};
-use tunemend::service::{Service, Status, ToolResponse, surface_definitions, tool_definitions};
+use tunemend::service::{
+    Service, Status, ToolResponse, advertised_schema, surface_definitions, tool_definitions,
+};
 use tunemend::store::Store;
 
 const USAGE: &str = "\
@@ -65,6 +67,7 @@ fn main() {
         }
         return;
     }
+    check_arguments(&args);
     let workspace = std::path::absolute(&workspace).unwrap_or_else(|e| fail(&e.to_string()));
     match args.first().map(String::as_str) {
         Some("tools") => {
@@ -134,6 +137,34 @@ fn main() {
         Some("--version" | "-V") => print_text(&format!("tunemend {}", env!("CARGO_PKG_VERSION"))),
         Some("--help" | "-h" | "help") | None => print_text(USAGE),
         Some(other) => fail(&format!("unknown command `{other}`\n\n{USAGE}")),
+    }
+}
+
+/// Refuses arguments no command reads: a mistyped `--workspace` would
+/// otherwise store work in the current directory.
+fn check_arguments(args: &[String]) {
+    let (names, options): (usize, &[&str]) = match args.first().map(String::as_str) {
+        Some("schema") => (1, &[]),
+        Some("call") => (1, &["--input"]),
+        Some("review") => (0, &["--port"]),
+        Some("tools" | "mcp" | "--version" | "-V" | "--help" | "-h") => (0, &[]),
+        _ => return,
+    };
+    let command = &args[0];
+    let mut rest = args[1..].iter();
+    let mut taken = 0;
+    while let Some(argument) = rest.next() {
+        if options.contains(&argument.as_str()) {
+            if rest.next().is_none() {
+                fail(&format!("{argument} needs a value"));
+            }
+        } else if argument.starts_with('-') || taken == names {
+            fail(&format!(
+                "unexpected argument `{argument}`; see `tunemend help {command}`"
+            ));
+        } else {
+            taken += 1;
+        }
     }
 }
 
@@ -224,8 +255,24 @@ async fn serve_review(workspace: PathBuf, port: u16) {
         std::io::stderr(),
         "review server at {url}; retry present_review for the listening link (Ctrl+C to stop)"
     );
-    let _ = tokio::signal::ctrl_c().await;
+    stop_requested().await;
     let _ = std::fs::remove_file(marker);
+}
+
+/// Waits for Ctrl+C or, on Unix, the terminate signal.
+async fn stop_requested() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 struct ComposerServer {
@@ -254,7 +301,7 @@ fn mcp_tools() -> Vec<Tool> {
     surface_definitions()
         .into_iter()
         .map(|definition| {
-            let schema = serde_json::to_value(definition.input_schema).expect("schema serializes");
+            let schema = advertised_schema(&definition);
             let mut tool = Tool::new(
                 definition.name,
                 definition.description,

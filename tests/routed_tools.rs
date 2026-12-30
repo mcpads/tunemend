@@ -1,5 +1,7 @@
-use serde_json::json;
-use tunemend::service::{Service, Status, operation_group, surface_definitions, tool_definitions};
+use serde_json::{Value, json};
+use tunemend::service::{
+    Service, Status, advertised_schema, operation_group, surface_definitions, tool_definitions,
+};
 
 #[test]
 fn every_operation_is_direct_or_discoverable_and_groups_refuse_cross_routing() {
@@ -61,4 +63,72 @@ fn routed_calls_keep_exact_job_replay_and_locate_invalid_arguments() {
     assert_eq!(bad.diagnostics[0].location, "/arguments/job_id");
     drop(service);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_listing_stays_small_and_points_to_exact_input_types() {
+    let root = std::env::temp_dir().join(format!("tunemend-listing-{}", std::process::id()));
+    let mut service = Service::new(&root);
+    let listed: usize = surface_definitions()
+        .iter()
+        .map(|d| d.name.len() + d.description.len() + advertised_schema(d).to_string().len())
+        .sum();
+    assert!(listed < 70_000, "the listing has {listed} bytes");
+
+    let edit = tool_definitions()
+        .into_iter()
+        .find(|d| d.name == "edit_project")
+        .unwrap();
+    let short = advertised_schema(&edit);
+    let exact = serde_json::to_value(&edit.input_schema).unwrap();
+    assert_eq!(
+        short["$defs"]["EditOperation"],
+        exact["$defs"]["EditOperation"]
+    );
+    let catalog = service.call("project", json!({"operation": "describe"}));
+    for entry in catalog.result["input_types"].as_array().unwrap() {
+        let name = entry["select"].as_str().unwrap();
+        let described = service.call("project", json!({"operation": "describe", "select": name}));
+        let mut schema = described.result["schema"].clone();
+        let definitions = schema["$defs"].take();
+        schema.as_object_mut().unwrap().remove("$defs");
+        if entry["used_by"] == "edit_project" {
+            assert_eq!(schema, exact["$defs"][name], "{name}");
+            assert_ne!(schema, short["$defs"][name], "{name}");
+        }
+        let text = described.result["schema"].to_string();
+        for part in text.split("#/$defs/").skip(1) {
+            let used = part.split('"').next().unwrap();
+            assert!(definitions[used].is_object(), "{name} lacks {used}");
+        }
+    }
+    assert!(!root.exists());
+}
+
+#[test]
+fn every_listed_operation_is_connected() {
+    let root = std::env::temp_dir().join(format!("tunemend-connected-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let mut service = Service::new(&root);
+    for operation in tool_definitions() {
+        // Values of the wrong type stop at the operation's own input check.
+        let schema = serde_json::to_value(&operation.input_schema).unwrap();
+        let mut arguments: serde_json::Map<String, Value> = schema["properties"]
+            .as_object()
+            .into_iter()
+            .flat_map(|properties| properties.keys())
+            .map(|name| (name.clone(), json!([[]])))
+            .collect();
+        if arguments.contains_key("job_id") {
+            arguments.insert("job_id".into(), json!(operation.name));
+        }
+        let response = service.call(operation.name, Value::Object(arguments));
+        assert!(
+            !response.summary.contains("not connected") && !response.summary.contains("panic"),
+            "{}: {response:?}",
+            operation.name
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }

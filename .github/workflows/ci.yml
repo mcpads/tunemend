@@ -20,15 +20,22 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: '26.0'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install the toolchain pinned in rust-toolchain.toml
         run: rustup toolchain install
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
-          python-version: '3.x'
+          python-version: '3.13'
       - run: cargo fmt --check
       - run: cargo test --locked --no-fail-fast
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Check packaged CLI and MCP workflows
         run: python scripts/package_release.py ${{ matrix.target }}
+      - name: Install from source with the installation script
+        if: runner.os == 'Linux'
+        run: |
+          sh scripts/install.sh "$RUNNER_TEMP/tunemend"
+          diff -r skills/tunemend "$RUNNER_TEMP/tunemend/share/tunemend/skills/tunemend"

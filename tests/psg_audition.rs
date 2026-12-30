@@ -509,3 +509,98 @@ fn channel_selections_split_the_output_mix_without_changing_the_chip() {
         assert!(!root.join(format!("out/{job}")).exists());
     }
 }
+
+#[test]
+fn write_times_past_the_longest_render_refuse() {
+    let root = workspace("late");
+    let mut service = Service::new(&root);
+    for (variant, clock) in [
+        ("sega", 3_579_545),
+        ("ay8910", 1_789_773),
+        ("dmg", 4_194_304),
+        ("nes_apu", 1_789_773),
+        ("huc6280", 3_579_545),
+        ("wonderswan", 3_072_000),
+    ] {
+        for (i, (unit, time)) in [
+            ("at_native_sample", u64::MAX),
+            ("at_native_sample", 1 << 63),
+            ("at_native_sample", 1 << 40),
+            ("at_tick", u64::MAX),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut write = json!({"data": 0});
+            write[unit] = json!(time);
+            if variant != "sega" {
+                write["register"] = json!(8);
+            }
+            let response = service.call(
+                "render_psg",
+                json!({"job_id":format!("{variant}-{i}"),"chip":{"variant":variant,"clock_hz":clock},
+                    "writes":[write],"destination":format!("out/{variant}-{i}")}),
+            );
+            assert_eq!(
+                response.status,
+                Status::Blocked,
+                "{variant} {unit} {time}: {response:?}"
+            );
+            assert!(
+                response.diagnostics[0].message.contains("120 seconds"),
+                "{response:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_vgz_file_renders_like_the_vgm_inside_it() {
+    let root = workspace("vgz");
+    let mut service = Service::new(&root);
+    let bytes = vgm(
+        &[0x50, 0x8e, 0x50, 0x0f, 0x50, 0x90, 0x61, 0x44, 0xac, 0x66],
+        None,
+    );
+    let mut vgz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+    vgz.extend(miniz_oxide::deflate::compress_to_vec(&bytes, 6));
+    let crc = !bytes.iter().fold(!0u32, |crc, b| {
+        (0..8).fold(crc ^ u32::from(*b), |c, _| {
+            if c & 1 == 1 {
+                c >> 1 ^ 0xedb8_8320
+            } else {
+                c >> 1
+            }
+        })
+    });
+    vgz.extend(crc.to_le_bytes());
+    vgz.extend((bytes.len() as u32).to_le_bytes());
+    // Some archives pad the file.
+    vgz.extend([0; 16]);
+    let mut retain = |name: &str, bytes: &[u8]| {
+        std::fs::write(root.join(name), bytes).unwrap();
+        let loaded = ok(
+            &mut service,
+            "load_instrument_source",
+            json!({"job_id": name, "path": name}),
+        );
+        loaded.result["source"].clone()
+    };
+    let sources = [retain("tune.vgm", &bytes), retain("tune.vgz", &vgz)];
+    let mut wavs = Vec::new();
+    for (i, source) in sources.iter().enumerate() {
+        let rendered = service.call(
+            "render_psg",
+            json!({"job_id": format!("vgz-{i}"), "vgm": source, "destination": format!("vgz-{i}")}),
+        );
+        assert_eq!(rendered.status, Status::Ok, "{rendered:#?}");
+        let wav = rendered
+            .artifacts
+            .iter()
+            .find(|a| a.path.ends_with(".wav"))
+            .unwrap();
+        wavs.push(std::fs::read(&wav.path).unwrap());
+    }
+    assert_eq!(wavs[0], wavs[1]);
+    let _ = std::fs::remove_dir_all(&root);
+}

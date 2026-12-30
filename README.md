@@ -24,7 +24,9 @@ Your agent handles the notes, instruments, mix and files. You can start from a d
 
 ## Listen, point, ask for a change
 
-Open the listening link your agent gives you. Mark a moment or a passage, add a comment if you want, and choose **Send to AI**. Back in the conversation, ask your agent to review the marks.
+Open the link your agent gives you. Choose **Mark this moment**, drag across the waveform to mark a passage, or write a comment on its own. Select a saved mark to revisit that version and replay the passage.
+
+The page saves your draft automatically. Choose **Send to AI** when you're ready. After **Sent** appears, ask your agent to review the feedback in the conversation. If the connection drops, keep the page open and choose **Retry save** or **Check delivery** as prompted.
 
 > The accompaniment gets in the way here.
 >
@@ -44,13 +46,33 @@ Give your agent this request:
 
 The agent downloads the matching release, checks its checksum and verifies the connection. The [installation guide](skills/tunemend/references/install.md) also covers source builds. Packages are built and tested for macOS 26+ Apple Silicon, Linux x64 (glibc 2.35+) and Windows x64. Codex and Claude Code connect through MCP.
 
+## Sounds
+
+Every part starts with a built-in sound chosen for its instrument, including a drum kit. For an older console feel, ask for NES or Game Boy channels:
+
+> Make the melody a Game Boy pulse with a little vibrato, and use noise for the drums.
+
+Your agent can also reuse samples and FM patches from files you supply, and checks a song for gaps, clashing notes and parts that are too quiet before you listen.
+
 ## Take the result with you
 
-Ask for a finished mix, separate stems, MIDI, or an editable project to continue later. Work is saved locally and survives a new conversation.
+Ask for a finished mix, a file that loops cleanly, separate stems, MIDI, or an editable project to continue later. Work is saved locally and survives a new conversation.
 
 MIDI carries the notes and supported controls; the editable project also keeps Tunemend's instruments, effects and mix. Putting the result into a particular game still depends on that game's audio tools. A chip preview is not a promise of identical sound on the original console.
 
 For agents: the [production skill](skills/tunemend/SKILL.md) covers creation, revision and delivery. Tool schemas provide the exact inputs.
+
+## Development
+
+Tunemend is written in Rust; `rust-toolchain.toml` selects the toolchain. Before sending a change, run:
+
+```sh
+cargo fmt --check
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+```
+
+Report a problem or propose a change through [issues](https://github.com/mcpads/tunemend/issues). Include the version, the request that failed and its response. Please do not attach game data you may not share.
 
 ## License
 

@@ -369,11 +369,38 @@ pub struct TimedWrite {
     pub data: u8,
 }
 
+/// The effect of every applied write, in order, kept as compact JSON text: a
+/// long stream has one per write, and most are never read back.
+#[derive(Default)]
+pub struct Effects {
+    text: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl Effects {
+    pub fn push(&mut self, effect: &Value) {
+        serde_json::to_writer(&mut self.text, effect).expect("serializes");
+        self.ends.push(self.text.len());
+    }
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+    pub fn get(&self, index: usize) -> Option<Value> {
+        let end = *self.ends.get(index)?;
+        let start = index.checked_sub(1).map_or(0, |i| self.ends[i]);
+        Some(serde_json::from_slice(&self.text[start..end]).expect("written above"))
+    }
+}
+
 pub struct Rendered {
     pub frames: Vec<[i16; 2]>,
-    /// Effect of every applied write, in order.
-    pub effects: Vec<Value>,
+    pub effects: Effects,
     pub peak: i32,
+    /// Output values that left the PCM16 range and were clamped.
+    pub clipped: u64,
     pub final_state: Value,
 }
 
@@ -406,12 +433,13 @@ pub fn render_muted(
     let mut psg = Psg::new(config)?;
     psg.mute_output(mute);
     let mut frames = Vec::with_capacity(end.saturating_sub(start) as usize);
-    let mut effects = Vec::with_capacity(writes.len());
+    let mut effects = Effects::default();
     let mut next = writes.iter().peekable();
     let mut peak = 0;
+    let mut clipped = 0;
     for n in 0..end {
         while let Some(write) = next.next_if(|w| w.native_sample == n) {
-            effects.push(match write.port {
+            effects.push(&match write.port {
                 PsgPort::Psg => psg.write(write.data).to_json(),
                 PsgPort::Stereo => {
                     let before = psg.write_stereo(write.data);
@@ -424,13 +452,17 @@ pub fn render_muted(
         let out = psg.tick();
         if n >= start {
             peak = peak.max(out[0].abs()).max(out[1].abs());
-            frames.push(out.map(|v| v.clamp(-32768, 32767) as i16));
+            frames.push(out.map(|v| {
+                clipped += u64::from(i16::try_from(v).is_err());
+                v.clamp(-32768, 32767) as i16
+            }));
         }
     }
     Ok(Rendered {
         frames,
         effects,
         peak,
+        clipped,
         final_state: psg.state(),
     })
 }
@@ -592,6 +624,18 @@ fn native_at(clock_hz: u32, seconds: f64) -> Result<u64, String> {
     Ok((seconds * f64::from(clock_hz) / f64::from(DIVIDER)).round() as u64)
 }
 
+/// Refuses a tick later than the longest render, so that later arithmetic on
+/// it cannot overflow.
+pub fn check_tick(clock_hz: u32, divider: u32, tick: u64) -> Result<u64, String> {
+    let last = MAX_RENDER_SECONDS * u64::from(clock_hz) / u64::from(divider);
+    if tick > last {
+        return Err(format!(
+            "the time is past {MAX_RENDER_SECONDS} seconds, the longest render (tick {last} at this clock)"
+        ));
+    }
+    Ok(tick)
+}
+
 /// Explicit writes in time order, each with its resolved native sample.
 pub fn explicit_writes(
     clock_hz: u32,
@@ -608,7 +652,9 @@ pub fn explicit_writes(
         }
         let native_sample = match (write.at_seconds, write.at_native_sample, write.at_tick) {
             (Some(seconds), None, None) => native_at(clock_hz, seconds).map_err(|e| (index, e))?,
-            (None, Some(sample), None) | (None, None, Some(sample)) => sample,
+            (None, Some(sample), None) | (None, None, Some(sample)) => {
+                check_tick(clock_hz, DIVIDER, sample).map_err(|e| (index, e))?
+            }
             _ => {
                 return Err((
                     index,
@@ -1015,6 +1061,27 @@ mod tests {
         psg.write(0x80 | channel << 5 | (period & 0xf) as u8);
         psg.write((period >> 4) as u8 & 0x3f);
         psg.write(0x90 | channel << 5 | attenuation);
+    }
+
+    #[test]
+    fn effects_read_back_exactly_and_stay_compact() {
+        let rows: Vec<Value> = (0..1000)
+            .map(|i| json!({"register":"tone 0","before":i,"after":i + 1,"cents":f64::from(i) / 7.0}))
+            .collect();
+        let mut effects = Effects::default();
+        assert!(effects.get(0).is_none());
+        for row in &rows {
+            effects.push(row);
+        }
+        assert_eq!(effects.len(), 1000);
+        assert!(
+            rows.iter()
+                .enumerate()
+                .all(|(i, r)| effects.get(i).as_ref() == Some(r))
+        );
+        assert!(effects.get(1000).is_none());
+        // About the JSON text of a row, where a parsed Value takes over 1 KB.
+        assert!(effects.text.len() < 100 * effects.len());
     }
 
     #[test]

@@ -127,10 +127,12 @@ impl Service {
             }
         }
         let latest: Vec<Presentation> = reader.documents(owner, "presentation")?;
-        let is_latest = latest.last().is_some_and(|p| p.id == presentation.id);
+        let latest = latest.last().map(|p| p.id.clone());
+        self.add_review_audio(&mut items);
         Ok(
             json!({"project": owner, "source": reviewed_source(owner), "kind": "source",
-            "presentation": presentation.id, "title": presentation.title, "items": items, "is_latest": is_latest}),
+            "presentation": presentation.id, "title": presentation.title, "items": items,
+            "is_latest": latest.as_ref() == Some(&presentation.id), "latest": latest}),
         )
     }
 
@@ -141,18 +143,22 @@ impl Service {
         sequence: Option<usize>,
         layout: RenderLayout,
         rendered: &crate::render::SourceRender,
+        sound_source: SoundSource,
         wav: &[u8],
     ) -> Result<SourceRender, ToolResponse> {
         let owner = source_owner(source);
         let store = self.store_mut(true)?;
         let sha256 = store.put_object(wav)?;
-        let count = store.reader().document_count(&owner, SOURCE_RENDERS)?;
+        let number =
+            store
+                .reader()
+                .next_document_number(&owner, SOURCE_RENDERS, "source-render-")?;
         Ok(SourceRender {
-            id: format!("source-render-{}", count + 1),
+            id: format!("source-render-{number}"),
             source: source.to_owned(),
             sequence: sequence.map(|s| s as u32),
             layout,
-            sound_source: REFERENCE_SOUND_SOURCE.into(),
+            sound_source: sound_source.name().into(),
             sample_rate: rendered.audio.sample_rate,
             content_samples: rendered.audio.content_samples,
             length_samples: rendered.audio.left.len() as u64,
@@ -176,7 +182,11 @@ impl Service {
             bytes,
             render.sequence.map(|s| s as usize),
             &render.layout,
-            &reference_soundfont(),
+            SoundSource::named(&render.sound_source)
+                .ok_or_else(|| {
+                    format!("this version has no sound source `{}`", render.sound_source)
+                })?
+                .font(),
             render.sample_rate,
         )
         .map_err(|e| e.to_string())?;
@@ -322,30 +332,51 @@ pub(super) fn gain_for_peak(peak: f32, gain: Option<crate::mix::Tenths>) -> f64 
     (total * 10.0).floor() / 10.0
 }
 
-/// Full-scale use of a stored WAV: float samples above 1.0, or integer
-/// samples at the extreme codes, where the encoding may have clamped.
-pub(super) fn full_scale_use(bytes: &[u8]) -> Option<Value> {
-    let wav = crate::wav::parse(bytes).ok()?;
+/// Use the existing full-scale check to collect a small overview for seeking.
+/// Each column covers whole frames across all channels, including the last frame.
+/// Only the display is scaled to this file's peak.
+pub(super) fn review_envelope(bytes: &[u8]) -> (Vec<u8>, Option<Value>) {
+    let Ok(wav) = crate::wav::parse(bytes) else {
+        return (Vec::new(), None);
+    };
     let width = usize::from(wav.bits / 8).max(1);
+    let columns = wav.frames.min(512);
+    let mut peaks = vec![0.0f64; columns];
     let mut peak = 0.0f64;
     let mut over = 0usize;
-    for sample in wav.data.chunks_exact(width) {
-        let value = crate::wav::normalized(wav.format, sample).abs();
-        peak = peak.max(value);
-        let at_limit = match wav.format {
-            crate::wav::Format::Float => value > 1.0,
-            crate::wav::Format::Int => {
-                value >= 1.0 - 1.0 / f64::from(1u32 << (wav.bits - 1).min(31))
-            }
-        };
-        over += usize::from(at_limit);
+    let stride = usize::from(wav.block_align);
+    for (i, column) in peaks.iter_mut().enumerate() {
+        let boundary = |n: usize| (n as u64 * wav.frames as u64 / columns as u64) as usize * stride;
+        for sample in wav.data[boundary(i)..boundary(i + 1)].chunks_exact(width) {
+            let value = crate::wav::normalized(wav.format, sample).abs();
+            *column = column.max(value);
+            let at_limit = match wav.format {
+                crate::wav::Format::Float => value > 1.0,
+                crate::wav::Format::Int => {
+                    value >= 1.0 - 1.0 / f64::from(1u32 << (wav.bits - 1).min(31))
+                }
+            };
+            over += usize::from(at_limit);
+        }
+        peak = peak.max(*column);
     }
-    (over > 0).then(|| match wav.format {
+    let waveform = peaks
+        .into_iter()
+        .map(|v| {
+            if peak == 0.0 {
+                0
+            } else {
+                (255.0 * (v / peak)).round() as u8
+            }
+        })
+        .collect();
+    let warning = (over > 0).then(|| match wav.format {
         crate::wav::Format::Float => json!({"sample_peak": peak, "samples_over_full_scale": over,
             "note": "float samples above full scale clip in browsers and players; the person may hear distortion that is not in the music"}),
         crate::wav::Format::Int => json!({"sample_peak": peak, "samples_at_full_scale": over,
             "note": "integer samples at the extreme codes may have been clamped by the encoding"}),
-    })
+    });
+    (waveform, warning)
 }
 
 /// A marked sample of a source render, located on its source clock.
@@ -471,4 +502,36 @@ pub(super) fn write_source_reviews(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::review_envelope;
+    use crate::measure::wav::{SampleEncoding, encode};
+
+    #[test]
+    fn overview_keeps_silence_and_both_channels_on_the_frame_clock() {
+        let samples = [vec![0.0, -0.5, 0.0], vec![0.0, 0.0, 0.25]];
+        for encoding in [
+            SampleEncoding::PcmS16,
+            SampleEncoding::PcmS24,
+            SampleEncoding::Float32,
+        ] {
+            let (peaks, warning) = review_envelope(&encode(&samples, 44_100, encoding));
+            assert_eq!(peaks, [0, 255, 128]);
+            assert!(warning.is_none());
+        }
+        let mut samples = vec![0.0; 1025];
+        samples[1024] = 1.2;
+        let (peaks, warning) =
+            review_envelope(&encode(&[samples], 16_000, SampleEncoding::Float32));
+        assert_eq!(peaks.len(), 512);
+        assert!(peaks[..511].iter().all(|p| *p == 0));
+        assert_eq!(peaks[511], 255);
+        assert_eq!(warning.unwrap()["samples_over_full_scale"], 1);
+        assert_eq!(
+            review_envelope(&encode(&[vec![0.0; 7]], 16_000, SampleEncoding::PcmS16)).0,
+            [0; 7]
+        );
+    }
 }

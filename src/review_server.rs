@@ -1,22 +1,26 @@
 //! The local listening screen: plays presented renders and stores what the
 //! person marks. It offers no editing; music changes stay with the agent.
 
-use std::net::SocketAddr;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use axum::extract::{Path as UrlPath, State};
-use axum::http::{Request, StatusCode};
+use axum::http::header::{HOST, ORIGIN};
+use axum::http::{HeaderMap, Request, StatusCode};
+use axum::middleware::{Next, from_fn};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tower_http::services::ServeFile;
 
 use crate::review::Mark;
 use crate::service::{Service, Status, ToolResponse};
-use crate::store::Store;
+use crate::store::{Store, sha256_hex};
 
 const PAGE: &str = include_str!("review_page.html");
 /// Written while a standalone screen runs, so other processes can link to it.
@@ -37,6 +41,7 @@ pub fn lock_service(service: &SharedService) -> MutexGuard<'_, Service> {
 
 #[derive(Deserialize)]
 struct DraftBody {
+    draft_version: Option<String>,
     #[serde(default)]
     marks: Vec<Mark>,
     #[serde(default)]
@@ -46,6 +51,7 @@ struct DraftBody {
 #[derive(Deserialize)]
 struct DeliverBody {
     delivery_id: String,
+    draft_version: Option<String>,
 }
 
 async fn with_service<T: Send + 'static>(
@@ -66,9 +72,53 @@ fn reply(response: ToolResponse) -> Response {
     (code, Json(response)).into_response()
 }
 
+/// Text that tells a workspace's own listening screen from another program
+/// that took over its port.
+fn identity(workspace: &Path) -> String {
+    let directory = Store::directory_for(workspace);
+    let directory = std::fs::canonicalize(&directory).unwrap_or(directory);
+    format!(
+        "tunemend {}",
+        sha256_hex(directory.to_string_lossy().as_bytes())
+    )
+}
+
+/// Whether a request was addressed to this machine and, when a page sent it,
+/// came from this screen. A website whose name was pointed at 127.0.0.1
+/// fails the first check, and any other page the second.
+fn from_this_screen(headers: &HeaderMap) -> bool {
+    let text = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    let Some(host) = text(HOST) else {
+        return false;
+    };
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    };
+    let local = matches!(name, "127.0.0.1" | "localhost" | "[::1]");
+    local
+        && match headers.get(ORIGIN) {
+            None => true,
+            Some(_) => text(ORIGIN) == Some(&format!("http://{host}")),
+        }
+}
+
+async fn local_only(request: Request<axum::body::Body>, next: Next) -> Response {
+    if from_this_screen(request.headers()) {
+        next.run(request).await
+    } else {
+        (
+            StatusCode::FORBIDDEN,
+            "the listening screen answers only its own page on this computer",
+        )
+            .into_response()
+    }
+}
+
 pub fn router(service: SharedService) -> Router {
+    let identity = identity(lock_service(&service).workspace());
     Router::new()
-        .route("/health", get(|| async { "ok" }))
+        .route("/health", get(move || async move { identity }))
         .route(
             "/review/{project}/{presentation}",
             get(|| async { Html(PAGE) }),
@@ -79,11 +129,8 @@ pub fn router(service: SharedService) -> Router {
                 |State(service): State<SharedService>,
                  UrlPath((project, presentation)): UrlPath<(String, String)>| async move {
                     with_service(service, move |s| {
-                        match s.review_page(&project, &presentation) {
-                            Ok(page) => {
-                                let draft = s.draft(&project, &presentation);
-                                Json(json!({"page": page, "draft": draft})).into_response()
-                            }
+                        match s.screen_state(&project, &presentation) {
+                            Ok(state) => Json(state).into_response(),
                             Err(response) => reply(response),
                         }
                     })
@@ -99,7 +146,13 @@ pub fn router(service: SharedService) -> Router {
                  Json(body): Json<DraftBody>| async move {
                     reply(
                         with_service(service, move |s| {
-                            s.save_draft(&project, &presentation, body.marks, body.text)
+                            s.save_draft_if_current(
+                                &project,
+                                &presentation,
+                                body.marks,
+                                body.text,
+                                body.draft_version.as_deref(),
+                            )
                         })
                         .await,
                     )
@@ -114,7 +167,12 @@ pub fn router(service: SharedService) -> Router {
                  Json(body): Json<DeliverBody>| async move {
                     reply(
                         with_service(service, move |s| {
-                            s.deliver_draft(&project, &presentation, &body.delivery_id)
+                            s.deliver_draft_if_current(
+                                &project,
+                                &presentation,
+                                &body.delivery_id,
+                                body.draft_version.as_deref(),
+                            )
                         })
                         .await,
                     )
@@ -144,6 +202,7 @@ pub fn router(service: SharedService) -> Router {
                 },
             ),
         )
+        .layer(from_fn(local_only))
         .with_state(service)
 }
 
@@ -159,19 +218,51 @@ pub async fn start(service: SharedService, port: u16) -> std::io::Result<String>
     Ok(format!("http://{address}"))
 }
 
-/// URL of a standalone screen started for this workspace, if it still answers.
+/// URL of a standalone screen started for this workspace, if that screen
+/// still answers there.
 pub fn running_server_url(workspace: &Path) -> Option<String> {
     let text = std::fs::read_to_string(Store::directory_for(workspace).join(SERVER_FILE)).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
     let url = value.get("url")?.as_str()?.to_owned();
     let address: SocketAddr = url.trim_start_matches("http://").parse().ok()?;
-    std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(300)).ok()?;
-    Some(url)
+    let wait = Duration::from_millis(300);
+    let mut stream = TcpStream::connect_timeout(&address, wait).ok()?;
+    stream.set_read_timeout(Some(wait)).ok()?;
+    stream.set_write_timeout(Some(wait)).ok()?;
+    write!(
+        stream,
+        "GET /health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )
+    .ok()?;
+    let mut answer = String::new();
+    stream.take(4096).read_to_string(&mut answer).ok()?;
+    answer.ends_with(&identity(workspace)).then_some(url)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_this_screen_is_answered() {
+        let headers = |host: &str, origin: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            headers.insert(HOST, host.parse().unwrap());
+            if let Some(origin) = origin {
+                headers.insert(ORIGIN, origin.parse().unwrap());
+            }
+            from_this_screen(&headers)
+        };
+        assert!(headers("127.0.0.1:4100", None));
+        assert!(headers("localhost:4100", Some("http://localhost:4100")));
+        assert!(headers("[::1]:4100", None));
+        assert!(!headers("attacker.example:4100", None));
+        assert!(!headers("127.0.0.1.attacker.example", None));
+        assert!(!headers("127.0.0.1:4100", Some("http://attacker.example")));
+        assert!(!headers("127.0.0.1:4100", Some("http://127.0.0.1:9000")));
+        assert!(!headers("127.0.0.1:4100", Some("null")));
+        assert!(!from_this_screen(&HeaderMap::new()));
+    }
 
     #[test]
     fn a_panic_under_the_lock_does_not_block_later_calls() {
@@ -183,7 +274,7 @@ mod tests {
         });
         assert!(stopped.join().is_err());
         assert!(service.is_poisoned());
-        let response = lock_service(&service).call("get_capabilities", json!({}));
+        let response = lock_service(&service).call("get_capabilities", serde_json::json!({}));
         assert_eq!(response.status, Status::Ok);
         assert!(!service.is_poisoned());
     }

@@ -16,7 +16,8 @@ mod audition;
 pub use audition::{DspEnvelope, DspPitch, RenderInstrumentInput, StereoVolume};
 mod batch;
 pub use batch::{
-    MAX_BATCH_RENDERS, RenderBatchInput, RenderSpan, StemMaster, StemSelection, VoiceGroup,
+    DiscardRenderAudioInput, MAX_BATCH_RENDERS, RenderBatchInput, RenderSpan, StemMaster,
+    StemSelection, VoiceGroup,
 };
 mod delivery;
 mod editing;
@@ -49,6 +50,7 @@ pub use psg::{
 };
 mod projects;
 mod psx_seq;
+mod publication;
 pub use psx_seq::{
     ExportPsxSequenceInput, InspectPsxSequenceInput, LoadPsxSequenceInput, PsxSequenceView,
     RenderPsxSequenceInput,
@@ -68,7 +70,7 @@ mod audio_clips;
 mod referenced_data;
 mod surface;
 mod tools;
-pub use surface::{operation_group, surface_definitions};
+pub use surface::{advertised_schema, operation_group, surface_definitions};
 mod transformation;
 pub use transformation::TransformVgmInput;
 mod vab;
@@ -101,7 +103,7 @@ use crate::render::{MAX_TAIL_SECONDS, wav_bytes};
 use crate::review::{
     Feedback, FeedbackState, Mark, Presentation, PresentedRender, Render, RenderLayout,
 };
-use crate::soundfont::{REFERENCE_SOUND_SOURCE, reference_soundfont};
+use crate::soundfont::SoundSource;
 use crate::store::{Store, StoreError, Writer, sha256_hex};
 use crate::timeline::{Rational, RenderPosition, content_seconds, locate_in_render, seconds_at};
 
@@ -189,7 +191,12 @@ impl From<StoreError> for ToolResponse {
 }
 
 /// Store writes a tool commits together with its job record.
-type Pending = Box<dyn FnOnce(&Writer) -> Result<(), StoreError>>;
+type StoreWrite = Box<dyn FnOnce(&Writer) -> Result<(), StoreError>>;
+
+enum Pending {
+    Write(StoreWrite),
+    Publish(publication::StagedExport),
+}
 type Handled = Result<(ToolResponse, Option<Pending>), ToolResponse>;
 
 fn done(response: ToolResponse) -> Handled {
@@ -200,7 +207,7 @@ fn commit(
     response: ToolResponse,
     pending: impl FnOnce(&Writer) -> Result<(), StoreError> + 'static,
 ) -> Handled {
-    Ok((response, Some(Box::new(pending))))
+    Ok((response, Some(Pending::Write(Box::new(pending)))))
 }
 
 /// Keeps a call from reporting success when its job was recorded meanwhile.
@@ -227,6 +234,15 @@ impl RenderRecord {
     fn audio_present(&self, store: &Store) -> bool {
         store.object_path(&self.object).is_file()
     }
+    /// The WAV, checked against the record's hash.
+    fn audio(&self, store: &Store) -> Result<Vec<u8>, StoreError> {
+        store.read_object(&self.object).map_err(|e| {
+            StoreError(format!(
+                "the audio of `{id}` cannot be used: {e}. render_batch with regenerate_renders [\"{id}\"] renders it again and checks the hash",
+                id = self.render.id
+            ))
+        })
+    }
 }
 
 /// Refusal for a render whose audio is absent from this workspace.
@@ -235,7 +251,7 @@ fn absent_render_audio(project: &str, render: &str, location: &str) -> ToolRespo
         Code::MissingRenderAudio,
         location,
         format!(
-            "render `{render}` of `{project}` has no audio in this workspace: it was imported as a record without audio, keeping its recorded hash. Restore it with render_batch {{\"project\": \"{project}\", \"regenerate_renders\": [\"{render}\"]}}, which renders it again and checks the hash, or use another render"
+            "render `{render}` of `{project}` has no audio in this workspace: it was imported without audio, or discard_render_audio deleted it; the record keeps its hash. Restore it with render_batch {{\"job_id\": \"<new id>\", \"project\": \"{project}\", \"regenerate_renders\": [\"{render}\"]}}, which renders it again and checks the hash, or use another render"
         ),
     )
 }
@@ -266,6 +282,11 @@ pub struct Service {
     /// Verified records of a bundle being imported, by (collection, id),
     /// readable before the import commits them.
     staged: std::collections::BTreeMap<(String, String), Value>,
+    /// Integrated loudness of presented WAVs by object hash; `None` when
+    /// silent or unreadable.
+    loudness: std::collections::BTreeMap<String, Option<f64>>,
+    /// Small display envelopes keyed by the same immutable WAVs.
+    waveforms: std::collections::BTreeMap<String, Vec<u8>>,
 }
 
 type Canonicalize = fn(&Value) -> Option<Value>;
@@ -317,6 +338,7 @@ fn canonicalizer(tool: &str) -> Option<Canonicalize> {
         "edit_project" => typed::<EditProjectInput>,
         "render_preview" => typed::<RenderPreviewInput>,
         "render_batch" => typed::<RenderBatchInput>,
+        "discard_render_audio" => typed::<DiscardRenderAudioInput>,
         "present_review" => typed::<PresentReviewInput>,
         "record_feedback" => typed::<RecordFeedbackInput>,
         "export_project" => typed::<ExportProjectInput>,
@@ -333,13 +355,94 @@ fn canonical_arguments(tool: &str, arguments: &Value) -> Value {
 }
 
 fn parse<T: DeserializeOwned>(arguments: Value) -> Result<T, ToolResponse> {
-    serde_json::from_value(arguments).map_err(|error| {
+    serde_path_to_error::deserialize(&arguments).map_err(|error| {
+        let mut location = json_pointer(error.path());
+        let mut message = error.inner().to_string();
+        if let Some((deeper, reason)) = inside_operation(&arguments, &location) {
+            (location, message) = (deeper, reason);
+        }
         ToolResponse::refused(
             Code::SchemaMismatch,
-            "",
-            format!("the arguments do not match the tool schema: {error}"),
+            &location,
+            format!(
+                "the arguments do not match the tool schema: {}",
+                with_object_shape(message)
+            ),
         )
     })
+}
+
+/// The list item of an edit operation that does not fit. The reader of a
+/// tagged operation cannot tell its fields apart, so they are read again.
+fn inside_operation(arguments: &Value, location: &str) -> Option<(String, String)> {
+    fn first_misfit<T: DeserializeOwned>(list: &Value) -> Option<(String, String)> {
+        let error = serde_path_to_error::deserialize::<_, Vec<T>>(list).err()?;
+        Some((json_pointer(error.path()), error.inner().to_string()))
+    }
+    location.strip_prefix("/request/operations/")?;
+    let operation = arguments.pointer(location)?;
+    let field = match operation.get("op")?.as_str()? {
+        "add_notes" | "update_notes" => "notes",
+        "set_control_points" | "set_mix_automation" | "set_effect_automation" => "points",
+        "set_sections" => "sections",
+        "set_markers" => "markers",
+        "set_tempo_map" => "tempo_map",
+        "set_time_signatures" => "time_signatures",
+        _ => return None,
+    };
+    let list = operation.get(field)?;
+    let (item, reason) = match (operation["op"].as_str()?, field) {
+        ("add_notes", _) => first_misfit::<crate::composition::Note>(list),
+        ("update_notes", _) => first_misfit::<crate::edit::NoteUpdate>(list),
+        ("set_control_points", _) => first_misfit::<crate::composition::ControlPoint>(list),
+        (_, "points") => first_misfit::<crate::mix::MixPoint>(list),
+        (_, "sections") => first_misfit::<crate::composition::Section>(list),
+        (_, "markers") => first_misfit::<crate::composition::Marker>(list),
+        (_, "tempo_map") => first_misfit::<TempoChange>(list),
+        _ => first_misfit::<TimeSignature>(list),
+    }?;
+    Some((format!("{location}/{field}{item}"), reason))
+}
+
+/// Replaces the reader's name for a tagged object with what to write.
+fn with_object_shape(message: String) -> String {
+    const PHRASE: &str = "internally tagged enum ";
+    let Some((before, name)) = message.split_once(PHRASE) else {
+        return message;
+    };
+    let shape = match name {
+        "MixTarget" => {
+            r#"an object: {"kind": "voice", "id": "<voice>"}, {"kind": "bus", "id": "<bus>"} or {"kind": "master"}"#
+        }
+        "RenderLayout" => {
+            r#"an object: {"kind": "full", "loop_passes": 1}, {"kind": "excerpt", "start": 0, "end": 960} or {"kind": "loop"}"#
+        }
+        "RenderSpan" => {
+            r#"an object: {"kind": "full", "loop_passes": 1}, {"kind": "excerpt", "start": 0, "end": 960}, {"kind": "section", "id": "<section>"}, {"kind": "sections"} or {"kind": "loop"}"#
+        }
+        "Timebase" => r#"an object: {"kind": "music", "ppq": 480} or {"kind": "effect"}"#,
+        "EditOperation" => {
+            r#"an object naming its operation in `op`, such as {"op": "remove_notes", "ids": ["n1"]}"#
+        }
+        "StemSelection" => r#"an object naming the split in `by`, such as {"by": "voice"}"#,
+        _ => "an object with the field that names its kind; the tool's schema lists the forms",
+    };
+    format!("{before}{shape}")
+}
+
+/// The JSON pointer of a value that did not fit; it stops at the closest
+/// value the reader could tell apart, such as one operation of an edit.
+fn json_pointer(path: &serde_path_to_error::Path) -> String {
+    use serde_path_to_error::Segment;
+    path.iter()
+        .filter_map(|segment| match segment {
+            Segment::Seq { index } => Some(format!("/{index}")),
+            Segment::Map { key } | Segment::Enum { variant: key } => {
+                Some(format!("/{}", key.replace('~', "~0").replace('/', "~1")))
+            }
+            Segment::Unknown => None,
+        })
+        .collect()
 }
 
 impl Service {
@@ -349,6 +452,8 @@ impl Service {
             store: None,
             review_base_url: None,
             staged: Default::default(),
+            loudness: Default::default(),
+            waveforms: Default::default(),
         }
     }
     /// A workspace-wide document (collection, id), including records an
@@ -455,7 +560,7 @@ impl Service {
             };
             let hashes = [request_hash.as_str(), raw_hash.as_str()];
             // Finished jobs answer without waiting for other processes.
-            if let Some(replay) = self.replay_call(tool, job_id, &hashes, &arguments) {
+            if let Some(replay) = self.replay_call(tool, job_id, &hashes, &arguments, false) {
                 return replay;
             }
             _changes = match Store::lock_changes(&self.workspace, CHANGE_WAIT) {
@@ -468,10 +573,11 @@ impl Service {
                 }
             };
             // Another process may have run this job during the wait.
-            if let Some(replay) = self.replay_call(tool, job_id, &hashes, &arguments) {
+            if let Some(replay) = self.replay_call(tool, job_id, &hashes, &arguments, true) {
                 return replay;
             }
         }
+        let fresh = self.fresh_destination(&arguments);
         let (mut response, pending) = match self.dispatch(tool, arguments) {
             Ok(handled) => handled,
             Err(response) => (response, None),
@@ -483,12 +589,15 @@ impl Service {
         if response.status == Status::Error {
             return response;
         }
+        if let Some(Pending::Publish(export)) = pending {
+            return export.publish(self, &job_id, &request_hash, response);
+        }
         // Blocked outcomes are recorded too, so a retry gets the same answer.
         let record = serde_json::to_value(&response).expect("responses serialize");
         let committed = self.store_mut(true).and_then(|store| {
             store.write(|writer| {
                 refuse_recorded_job(writer, &job_id)?;
-                if let Some(pending) = pending {
+                if let Some(Pending::Write(pending)) = pending {
                     pending(writer)?;
                 }
                 writer.record_job(&job_id, tool, &request_hash, &record)
@@ -496,11 +605,31 @@ impl Service {
         });
         match committed {
             Ok(()) => response,
-            Err(error) => ToolResponse {
-                job_id: Some(job_id),
-                ..ToolResponse::error(error.0)
-            },
+            Err(error) => {
+                // Files of an unrecorded job would block its own retry.
+                if let Some(path) = fresh.filter(|_| response.status == Status::Ok) {
+                    let _ = if path.is_dir() {
+                        std::fs::remove_dir_all(&path)
+                    } else {
+                        std::fs::remove_file(&path)
+                    };
+                }
+                ToolResponse {
+                    job_id: Some(job_id),
+                    ..ToolResponse::error(error.0)
+                }
+            }
         }
+    }
+    /// The call's `destination` when nothing is there yet, so that whatever
+    /// it holds afterwards came from this call.
+    fn fresh_destination(&self, arguments: &Value) -> Option<PathBuf> {
+        let path = self.workspace.join(arguments.get("destination")?.as_str()?);
+        let empty = match std::fs::read_dir(&path) {
+            Ok(mut entries) => entries.next().is_none(),
+            Err(_) => !path.exists(),
+        };
+        empty.then_some(path)
     }
     /// The recorded response of a repeated tool call, with a current review URL.
     fn replay_call(
@@ -509,8 +638,14 @@ impl Service {
         job_id: &str,
         request_hashes: &[&str],
         arguments: &Value,
+        locked: bool,
     ) -> Option<ToolResponse> {
         let mut replay = self.replay(tool, job_id, request_hashes)?;
+        if tool == "export_project" && replay.replayed && replay.status == Status::Error {
+            // A prepared job still has filesystem work to do. Never run it
+            // on the fast path before acquiring the workspace lock.
+            return locked.then(|| publication::resume(self, job_id, arguments, replay.result));
+        }
         let text = |key: &str| arguments.get(key).and_then(Value::as_str);
         if tool == "present_review"
             && replay.status == Status::Ok
@@ -640,6 +775,7 @@ impl Service {
             "compare_revisions" => self.compare(parse(arguments)?).map(|r| (r, None)),
             "render_preview" => self.render_preview(parse(arguments)?),
             "render_batch" => self.render_batch(parse(arguments)?),
+            "discard_render_audio" => self.discard_render_audio(parse(arguments)?),
             "measure_audio" => self.measure_audio(parse(arguments)?),
             "compare_audio" => self.compare_audio(parse(arguments)?),
             "present_review" => self.present_review(parse(arguments)?),
@@ -648,7 +784,9 @@ impl Service {
             "export_project" => self.export_project(parse(arguments)?),
             "import_project" => self.import_project(parse(arguments)?),
             "convert_for_target" => self.convert_for_target(parse(arguments)?),
-            _ => unreachable!("checked against tool_definitions"),
+            _ => Err(ToolResponse::error(format!(
+                "`{tool}` is listed but not connected; this is a defect in Tunemend"
+            ))),
         }
     }
     fn project(&mut self, project: &str) -> Result<(ProjectInfo, Value), ToolResponse> {
@@ -665,16 +803,9 @@ impl Service {
         if info.midi_source.is_none()
             && let Some(hash) = settings.pointer("/source/sha256").and_then(Value::as_str)
         {
-            let bytes = std::fs::read(store.object_path(hash)).map_err(|e| {
-                ToolResponse::error(format!("the original MIDI object is unavailable: {e}"))
-            })?;
-            if sha256_hex(&bytes) != hash {
-                return Err(ToolResponse::refused(
-                    Code::UnsupportedMidi,
-                    "/midi_source",
-                    "the original MIDI object does not match its hash",
-                ));
-            }
+            let bytes = store
+                .read_object(hash)
+                .map_err(|e| ToolResponse::error(format!("the original MIDI: {e}")))?;
             info.midi_source = Some(crate::midi::MidiSource {
                 sha256: hash.into(),
                 bytes,

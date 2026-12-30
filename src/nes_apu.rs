@@ -944,7 +944,7 @@ impl Chip for NesApu {
     fn apply(&mut self, target: Target, data: u8) -> Value {
         match target {
             Target::Register(offset) => self.write_register(offset, data),
-            Target::MemoryBlock(index) => match self.blocks.get(usize::from(index)).cloned() {
+            Target::MemoryBlock(index) => match self.blocks.get(index as usize).cloned() {
                 Some(block) => self.write_memory(&block),
                 None => json!({"ignored":"no such memory block"}),
             },
@@ -1283,7 +1283,7 @@ pub fn note_writes(
         reports.push(report);
     }
     for (i, _) in blocks.iter().enumerate() {
-        writes.push((0, 0, NOTE_SETUP.len() + i, Target::MemoryBlock(i as u16), 0));
+        writes.push((0, 0, NOTE_SETUP.len() + i, Target::MemoryBlock(i as u32), 0));
     }
     // At one tick: setup and memory, then releases, then starts; note order within each.
     writes.sort_by_key(|&(tick, class, index, _, _)| (tick, class, index));

@@ -49,4 +49,4 @@ For an authorized source build, use the selected checkout/commit or an existing 
 
 On Unix, `scripts/install.sh <prefix>` builds the binary and installs the complete skill under `<prefix>/share/tunemend/skills/`. Alternatively, run `cargo build --release --locked`, install `target/release/tunemend` (`tunemend.exe` on Windows), and copy `skills/tunemend/`. For this route, compare `--version` with the checkout’s Cargo package version, not a nonexistent release tag; verify the installed client calls as above. Other architectures require their own build and checks.
 
-The reference sound source and sample codecs are built in. No DAW or extra sound download is required. The optional Compile score backend needs Python 3 and consumer-supplied encoder/template/bank inputs; see the [score reference](score-target.md).
+The instruments, percussion kit and sample codecs are built in. No DAW or extra sound download is required. The optional Compile score backend needs Python 3 and consumer-supplied encoder/template/bank inputs; see the [score reference](score-target.md).

@@ -179,11 +179,7 @@ impl Service {
                     .files
                     .get("sample.bin")
                     .ok_or_else(|| ToolResponse::error("plan has no sample.bin"))?;
-                let bytes = std::fs::read(store.object_path(hash))
-                    .map_err(|e| ToolResponse::error(e.to_string()))?;
-                if sha256_hex(&bytes) != *hash {
-                    return Err(ToolResponse::error("sample object identity mismatch"));
-                }
+                let bytes = store.read_object(hash)?;
                 let loop_offset = conversion
                     .pointer("/loop/target_loop_offset")
                     .and_then(Value::as_u64)

@@ -124,7 +124,7 @@ fn overlapping_shared_channel_events_play_from_the_source_stream() {
     let mut service = Service::new(&root);
     let loaded = service.call("load_midi", json!({"job_id":"load","path":"source.mid"}));
     assert_eq!(loaded.status, Status::Ok, "{loaded:?}");
-    let request = json!({"job_id":"render","source":loaded.result["source"],"destination":"listen","sample_rate":16000,"layout":{"kind":"full","loop_passes":1}});
+    let request = json!({"job_id":"render","source":loaded.result["source"],"destination":"listen","sample_rate":16000,"sound_source":"reference-waveforms","layout":{"kind":"full","loop_passes":1}});
     let rendered = service.call("render_preview", request.clone());
     assert_eq!(rendered.status, Status::Ok, "{rendered:?}");
     assert_eq!(

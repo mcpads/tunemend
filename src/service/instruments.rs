@@ -122,13 +122,7 @@ impl Service {
         }
         let mut assets = BTreeMap::new();
         for (name, hash) in &record.assets {
-            let bytes = std::fs::read(store.object_path(hash))
-                .map_err(|e| ToolResponse::error(e.to_string()))?;
-            if sha256_hex(&bytes) != *hash {
-                return Err(ToolResponse::error(format!(
-                    "instrument asset {name} identity mismatch"
-                )));
-            }
+            let bytes = store.read_object(hash)?;
             assets.insert(name.clone(), bytes);
         }
         let bank = InstrumentBank::new(record.layout.clone(), assets)
